@@ -19,7 +19,7 @@ const source = (path) => readFileSync(path, 'utf8').replaceAll('\r\n', '\n');
 const canonical = source(proto);
 assert.equal(
   createHash('sha256').update(canonical).digest('hex'),
-  'cccc6477016cf1dbebaa2443fc1968187baa9082b30e373aa509f8f8027b36c0',
+  'b023af3d99c275deabba2e21417790e34e8f039c973b2f819695317023a6df80',
   'Coordinate proto updates with CinemaPlatform',
 );
 if (!process.argv.includes('--standalone')) {

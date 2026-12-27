@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { Inject, Injectable, Logger } from '@nestjs/common';
 import { PrismaService } from 'src/prisma/prisma.service';
 import {
@@ -8,9 +9,9 @@ import {
   BATCH_SIZE,
   INJECTION_TOKENS,
   NOTIFY_DAYS_BEFORE,
-  RABBITMQ_EVENTS,
   TIME_CONSTANTS,
 } from './constants/loyalty.constants';
+import { AggregateType, OutboxEventType } from './enums/loyalty.enums';
 import { ClientProxy } from '@nestjs/microservices';
 import { RefundPointsResponse } from './interfaces/loyalty-response.interface';
 import { PointsTransactionType } from './events/points-transaction-type.enum';
@@ -33,6 +34,22 @@ export class LoyaltyExpirationService {
     @Inject(INJECTION_TOKENS.RABBITMQ_LOYALTY_CLIENT)
     private readonly rabbitClient: ClientProxy,
   ) {}
+
+  static deterministicNotificationId(
+    userId: string,
+    expiresAtIso: string,
+    windowKey = `${NOTIFY_DAYS_BEFORE}d`,
+  ): string {
+    const hash = createHash('sha256')
+      .update(
+        `points-expiring:${userId.toLowerCase()}:${expiresAtIso}:${windowKey}`,
+      )
+      .digest();
+    hash[6] = (hash[6] & 0x0f) | 0x50;
+    hash[8] = (hash[8] & 0x3f) | 0x80;
+    const hex = hash.subarray(0, 16).toString('hex');
+    return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20, 32)}`;
+  }
 
   async notifyExpiringUsers(
     onProgress?: (processedTotal: number) => Promise<void>,
@@ -63,8 +80,6 @@ export class LoyaltyExpirationService {
         select: {
           id: true,
           userId: true,
-          balance: true,
-          balanceExpiresAt: true,
         },
         take: BATCH_SIZE,
         orderBy: { id: 'desc' },
@@ -74,26 +89,79 @@ export class LoyaltyExpirationService {
 
       lastSeenId = batch[batch.length - 1]?.id;
 
-      await this.prisma.loyaltyProfile.updateMany({
-        where: { id: { in: batch.map((p) => p.id) } },
-        data: {
-          lastExpiryNotificationAt: now,
-        },
-      });
+      for (const candidate of batch) {
+        const staged = await withTransactionRetry(this.prisma, async (tx) => {
+          if (!(await lockLoyaltyProfile(tx, candidate.userId))) return false;
+          const profile = await tx.loyaltyProfile.findUnique({
+            where: { userId: candidate.userId },
+            select: {
+              id: true,
+              userId: true,
+              balance: true,
+              balanceExpiresAt: true,
+              lastExpiryNotificationAt: true,
+            },
+          });
+          if (
+            !profile ||
+            profile.balance <= 0 ||
+            !profile.balanceExpiresAt ||
+            profile.balanceExpiresAt <= now ||
+            profile.balanceExpiresAt > thirtyDaysFromNow
+          ) {
+            return false;
+          }
+          if (
+            profile.lastExpiryNotificationAt &&
+            profile.lastExpiryNotificationAt >= notifiedBefore
+          ) {
+            return false;
+          }
 
-      for (const profile of batch) {
-        this.rabbitClient.emit(RABBITMQ_EVENTS.POINTS_EXPIRING, {
-          userId: profile.userId,
-          points: profile.balance,
-          expiresAt: profile.balanceExpiresAt?.toISOString(),
+          const expiresAtIso = profile.balanceExpiresAt.toISOString();
+          const windowKey = `${NOTIFY_DAYS_BEFORE}d`;
+          const notificationId =
+            LoyaltyExpirationService.deterministicNotificationId(
+              profile.userId,
+              expiresAtIso,
+              windowKey,
+            );
+
+          // D7: atomically persist notification outbox intent and lastExpiryNotificationAt.
+          const inserted = await tx.outboxEvent.createMany({
+            data: [
+              {
+                id: notificationId,
+                type: OutboxEventType.POINTS_EXPIRING,
+                payload: {
+                  notificationId,
+                  userId: profile.userId,
+                  points: profile.balance,
+                  expiresAt: expiresAtIso,
+                  window: windowKey,
+                },
+                aggregateType: AggregateType.LOYALTY_PROFILE,
+                aggregateId: profile.userId,
+              },
+            ],
+            skipDuplicates: true,
+          });
+
+          await tx.loyaltyProfile.update({
+            where: { id: profile.id },
+            data: { lastExpiryNotificationAt: now },
+          });
+
+          return inserted.count === 1;
         });
+
+        if (staged) total += 1;
       }
 
-      total += batch.length;
       if (onProgress) await onProgress(total);
     } while (lastSeenId);
     this.logger.log(
-      `[notify-expiring] Завершено. Відправлено сповіщень у RabbitMQ: ${total}`,
+      `[notify-expiring] Завершено. Заплановано сповіщень у transactional outbox: ${total}`,
     );
   }
 

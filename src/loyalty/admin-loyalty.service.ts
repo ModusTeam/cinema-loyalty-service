@@ -69,7 +69,7 @@ export class AdminLoyaltyService {
     const pagination = adminPagination(limit, skip);
     const history = await this.prisma.pointsTransaction.findMany({
       where: { userId },
-      orderBy: { createdAt: 'desc' },
+      orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
       ...pagination,
     });
 
@@ -250,7 +250,7 @@ export class AdminLoyaltyService {
     const [profiles, totalCount] = await Promise.all([
       this.prisma.loyaltyProfile.findMany({
         where: whereClause,
-        orderBy: { lifetimePoints: 'desc' },
+        orderBy: [{ lifetimePoints: 'desc' }, { userId: 'asc' }],
         ...pagination,
       }),
       this.prisma.loyaltyProfile.count({ where: whereClause }),
@@ -317,5 +317,122 @@ export class AdminLoyaltyService {
       newTier: updatedProfile.tier,
       success: true,
     };
+  }
+
+  async compensateGoldLossGrpc(
+    compensationId: string,
+    userId: string,
+    orderId: string,
+    adminId: string,
+    points: number,
+    reason: string,
+  ) {
+    if (!Number.isSafeInteger(points) || points <= 0) {
+      throw new RpcException({
+        code: GrpcStatus.INVALID_ARGUMENT,
+        message: 'GOLD compensation points must be a positive integer.',
+      });
+    }
+
+    const normalizedUserId = userId.toLowerCase();
+    const normalizedOrderId = orderId.toLowerCase();
+
+    try {
+      const record = await withTransactionRetry(this.prisma, async (tx) => {
+        // Global advisory lock on compensationId and orderId prevents concurrent double-payout.
+        await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${compensationId}, 0))`;
+        await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${normalizedOrderId}, 1))`;
+
+        const existingById = await tx.goldCompensation.findUnique({
+          where: { compensationId },
+        });
+        if (existingById) {
+          if (
+            existingById.userId.toLowerCase() !== normalizedUserId ||
+            existingById.orderId.toLowerCase() !== normalizedOrderId ||
+            existingById.adminId !== adminId ||
+            existingById.points !== points ||
+            existingById.reason !== reason
+          ) {
+            throw new RpcException({
+              code: GrpcStatus.ALREADY_EXISTS,
+              message: 'GOLD compensation parameters conflict.',
+            });
+          }
+          return existingById;
+        }
+
+        const existingByOrder = await tx.goldCompensation.findUnique({
+          where: { orderId: normalizedOrderId },
+        });
+        if (existingByOrder) {
+          throw new RpcException({
+            code: GrpcStatus.ALREADY_EXISTS,
+            message: 'Order already has a recorded GOLD compensation.',
+          });
+        }
+
+        await lockLoyaltyProfile(tx, normalizedUserId, true);
+        const profile = await currentStatsProfile(tx, normalizedUserId);
+        await expireLockedBalance(tx, profile);
+
+        const now = new Date();
+        const updatedProfile = await tx.loyaltyProfile.update({
+          where: { userId: normalizedUserId },
+          data: {
+            balance: { increment: points },
+            lifetimePoints: { increment: points },
+            yearPoints: { increment: points },
+            lastActivityAt: now,
+            balanceExpiresAt: this.calculator.addYears(now, 1),
+          },
+        });
+
+        const txRow = await tx.pointsTransaction.create({
+          data: {
+            userId: normalizedUserId,
+            type: 'GOLD_COMPENSATION',
+            points,
+            balanceAfter: updatedProfile.balance,
+            orderId: normalizedOrderId,
+            description: `[Admin: ${adminId}] GOLD compensation (${compensationId}): ${reason}`,
+          },
+        });
+
+        // Deliberately does NOT modify gold_upgrade_reservations or checkout_debits (D8).
+        return tx.goldCompensation.create({
+          data: {
+            compensationId,
+            userId: normalizedUserId,
+            orderId: normalizedOrderId,
+            adminId,
+            points,
+            reason,
+            balanceAfter: updatedProfile.balance,
+            tier: updatedProfile.tier,
+            pointsTransactionId: txRow.id,
+          },
+        });
+      });
+
+      return {
+        compensationId: record.compensationId,
+        userId: record.userId,
+        orderId: record.orderId,
+        points: record.points,
+        balance: record.balanceAfter,
+        tier: record.tier,
+        success: true,
+      };
+    } catch (error) {
+      if (error instanceof RpcException) throw error;
+      this.logger.error(
+        `Failed to record GOLD compensation ${compensationId} for order ${orderId}: ${error}`,
+      );
+      throw new RpcException({
+        code: GrpcStatus.INTERNAL,
+        message: 'An error occurred while recording GOLD compensation.',
+      });
+    }
   }
 }

@@ -13,6 +13,13 @@ export const adminAdjustmentSchema = userRequestSchema.extend({
     .regex(/^[!-~]{1,128}$/)
     .optional(),
 });
+export const goldCompensationSchema = userRequestSchema.extend({
+  compensationId: z.string().regex(/^[!-~]{1,128}$/),
+  orderId: z.guid(),
+  adminId: z.string().trim().min(1),
+  points: z.number().int().positive(),
+  reason: z.string().trim().min(1),
+});
 export const goldRequestSchema = userRequestSchema.extend({
   orderId: z.guid(),
 });

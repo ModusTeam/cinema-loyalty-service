@@ -23,6 +23,19 @@ export interface GetFullProfileResponse {
   balanceExpiresAt: string;
   isBirthdayWeek: boolean;
   goldUpgradeAvailable: boolean;
+  goldUpgradeStatusReason: string;
+  goldUpgradeOrderId: string;
+  previousMonthPendingGoldOrderIds: string[];
+}
+
+export interface CompensateGoldLossResponse {
+  compensationId: string;
+  userId: string;
+  orderId: string;
+  points: number;
+  balance: number;
+  tier: string;
+  success: boolean;
 }
 
 export interface DeductPointsResponse {

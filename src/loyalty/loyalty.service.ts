@@ -107,13 +107,36 @@ export class LoyaltyService {
     });
 
     const currentMonth = getUtcMonthKey();
-    const activeCurrentMonthReservation =
-      profile.tier === Tier.GOLD
-        ? await this.prisma.goldUpgradeReservation.findFirst({
-            where: { userId, month: currentMonth, releasedAt: null },
-            select: { id: true },
-          })
-        : null;
+    const activeReservations =
+      await this.prisma.goldUpgradeReservation.findMany({
+        where: { userId, releasedAt: null },
+        select: { month: true, orderId: true },
+        orderBy: { month: 'asc' },
+      });
+    const currentMonthReservation = activeReservations.find(
+      (r) => r.month === currentMonth,
+    );
+    const previousMonthPendingGoldOrderIds = activeReservations
+      .filter((r) => r.month < currentMonth && r.orderId !== null)
+      .map((r) => r.orderId!);
+
+    const goldUpgradeAvailable =
+      profile.tier === Tier.GOLD &&
+      currentMonthReservation === undefined &&
+      profile.goldUpgradeUsedMonth !== currentMonth;
+
+    let goldUpgradeStatusReason = 'not_eligible';
+    if (profile.tier === Tier.GOLD) {
+      if (goldUpgradeAvailable) {
+        goldUpgradeStatusReason = 'available';
+      } else if (currentMonthReservation?.orderId) {
+        goldUpgradeStatusReason = 'reserved';
+      } else if (profile.goldUpgradeUsedMonth === currentMonth) {
+        goldUpgradeStatusReason = 'used';
+      } else {
+        goldUpgradeStatusReason = 'reconciliation_required';
+      }
+    }
 
     return {
       userId: profile.userId,
@@ -125,10 +148,10 @@ export class LoyaltyService {
       tierExpiresAt: profile.tierExpiresAt?.toISOString() ?? '',
       balanceExpiresAt: profile.balanceExpiresAt?.toISOString() ?? '',
       isBirthdayWeek: this.calculator.isBirthdayWeek(profile.birthdayDate),
-      goldUpgradeAvailable:
-        profile.tier === Tier.GOLD &&
-        activeCurrentMonthReservation === null &&
-        profile.goldUpgradeUsedMonth !== currentMonth,
+      goldUpgradeAvailable,
+      goldUpgradeStatusReason,
+      goldUpgradeOrderId: currentMonthReservation?.orderId ?? '',
+      previousMonthPendingGoldOrderIds,
     };
   }
 
@@ -789,7 +812,7 @@ export class LoyaltyService {
     const [transactions, totalCount] = await this.prisma.$transaction([
       this.prisma.pointsTransaction.findMany({
         where: { userId },
-        orderBy: { createdAt: 'desc' },
+        orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
         take,
         skip: offset,
       }),

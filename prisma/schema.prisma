@@ -508,3 +508,20 @@ model RefundConfirmedFact {
   @@index([userId, sessionId])
   @@map("refund_confirmed_facts")
 }
+
+// Manual GOLD loss compensation (T029 / D8): separate from quota restoration & checkout debit refunds.
+model GoldCompensation {
+  compensationId      String   @id @map("compensation_id") @db.VarChar(128)
+  userId              String   @map("user_id") @db.Uuid
+  orderId             String   @unique @map("order_id") @db.Uuid
+  adminId             String   @map("admin_id") @db.VarChar(128)
+  points              Int
+  reason              String   @db.Text
+  balanceAfter        Int      @map("balance_after")
+  tier                Tier
+  pointsTransactionId String?  @unique @map("points_transaction_id") @db.Uuid
+  createdAt           DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+
+  @@index([userId])
+  @@map("gold_compensations")
+}

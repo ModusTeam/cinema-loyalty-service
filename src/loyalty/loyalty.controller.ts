@@ -5,6 +5,7 @@ import {
   discountRequestSchema,
   adminUsersRequestSchema,
   adminAdjustmentSchema,
+  goldCompensationSchema,
   type AdminUsersRequest,
 } from '../common/grpc-request.pipe';
 import { GrpcExceptionFilter } from '../common/grpc-exception.filter';
@@ -201,6 +202,28 @@ export class LoyaltyController {
     return this.adminLoyaltyService.grantVipStatusGrpc(
       data.userId,
       data.adminId,
+      data.reason,
+    );
+  }
+
+  @GrpcMethod('LoyaltyService', 'CompensateGoldLoss')
+  async compensateGoldLoss(
+    @Payload(new GrpcRequestPipe(goldCompensationSchema))
+    data: {
+      compensationId: string;
+      userId: string;
+      orderId: string;
+      adminId: string;
+      points: number;
+      reason: string;
+    },
+  ) {
+    return this.adminLoyaltyService.compensateGoldLossGrpc(
+      data.compensationId,
+      data.userId,
+      data.orderId,
+      data.adminId,
+      data.points,
       data.reason,
     );
   }
