@@ -60,6 +60,7 @@ services:
       JwtSettings__Audience: loyalty-e2e
       JwtSettings__ExpirationInMinutes: '30'
       SeedIdentity__Enabled: 'false'
+      Payments__AllowMockInProduction: 'true'
       TmdbSettings__ApiKey: local-test
       Gemini__ApiKey: local-test
       Gemini__BaseUrl: http://127.0.0.1:9

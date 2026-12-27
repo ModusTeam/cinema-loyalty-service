@@ -106,6 +106,15 @@ export class LoyaltyService {
       update: {},
     });
 
+    const currentMonth = getUtcMonthKey();
+    const activeCurrentMonthReservation =
+      profile.tier === Tier.GOLD
+        ? await this.prisma.goldUpgradeReservation.findFirst({
+            where: { userId, month: currentMonth, releasedAt: null },
+            select: { id: true },
+          })
+        : null;
+
     return {
       userId: profile.userId,
       tier: LoyaltyMapper.toGrpcTier(profile.tier),
@@ -116,10 +125,10 @@ export class LoyaltyService {
       tierExpiresAt: profile.tierExpiresAt?.toISOString() ?? '',
       balanceExpiresAt: profile.balanceExpiresAt?.toISOString() ?? '',
       isBirthdayWeek: this.calculator.isBirthdayWeek(profile.birthdayDate),
-      goldUpgradeAvailable: this.isGoldUpgradeAvailable(
-        profile.tier,
-        profile.goldUpgradeUsedMonth,
-      ),
+      goldUpgradeAvailable:
+        profile.tier === Tier.GOLD &&
+        activeCurrentMonthReservation === null &&
+        profile.goldUpgradeUsedMonth !== currentMonth,
     };
   }
 
