@@ -27,6 +27,8 @@ import { AdminLoyaltyService } from './admin-loyalty.service';
 import { RmqDeliveryService } from './consumers/rmq-delivery.service';
 import { SessionCompletionService } from './session-completion.service';
 import { SessionCompletedConsumer } from './consumers/session-completed.consumer';
+import { RefundFactsService } from './refund-facts.service';
+import { RefundConfirmedConsumer } from './consumers/refund-confirmed.consumer';
 
 @Module({
   imports: [
@@ -59,11 +61,13 @@ import { SessionCompletedConsumer } from './consumers/session-completed.consumer
     SessionCompletedConsumer,
     TicketPurchasedConsumer,
     UserDateOfBirthSetConsumer,
+    RefundConfirmedConsumer,
   ],
   providers: [
     LoyaltyService,
     CustomerFactsService,
     SessionCompletionService,
+    RefundFactsService,
     LoyaltyExpirationService,
     LoyaltySchedulerProducer,
     LoyaltyQueueProcessor,

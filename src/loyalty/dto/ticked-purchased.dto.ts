@@ -1,5 +1,6 @@
 import {
   IsNumber,
+  IsInt,
   IsEnum,
   IsDateString,
   IsUUID,
@@ -10,6 +11,10 @@ import {
 import { EventType } from '../enums/event-type.enum';
 
 export class TicketPurchasedDto {
+  @IsOptional()
+  @IsInt()
+  schemaVersion?: number;
+
   @IsUUID()
   eventId!: string;
 
@@ -18,6 +23,10 @@ export class TicketPurchasedDto {
 
   @IsUUID()
   orderId!: string;
+
+  @IsOptional()
+  @IsUUID()
+  sessionId?: string;
 
   @IsNumber()
   @Min(0)
@@ -38,6 +47,10 @@ export class TicketPurchasedDto {
   purchasedAt!: string;
 
   @IsOptional()
+  @IsDateString()
+  paidAt?: string;
+
+  @IsOptional()
   @IsNumber()
   @Min(0)
   paidAmount?: number;
@@ -52,6 +65,12 @@ export class TicketPurchasedDto {
   seatClass?: string;
 
   @IsOptional()
-  @IsNumber()
+  @IsInt()
+  @Min(1)
   ticketCount?: number;
+
+  @IsOptional()
+  @IsInt()
+  @Min(0)
+  vipTicketCount?: number;
 }

@@ -23,8 +23,12 @@ export class TicketPurchasedConsumer {
     await this.deliveries.handle('TicketPurchased', data, ctx, async () => {
       if (typeof data !== 'object' || data === null || Array.isArray(data))
         throw new PermanentMessageError('INVALID_PURCHASE_PAYLOAD');
-      // Unversioned producers use the original v1 contract.
-      if ('schemaVersion' in data && data.schemaVersion !== 1)
+      // Unversioned producers use the original v1 contract; v2 carries composition facts.
+      const rawVersion =
+        'schemaVersion' in data
+          ? (data as { schemaVersion?: unknown }).schemaVersion
+          : undefined;
+      if (rawVersion !== undefined && rawVersion !== 1 && rawVersion !== 2)
         throw new PermanentMessageError('INVALID_PURCHASE_PAYLOAD');
       const dto = plainToInstance(TicketPurchasedDto, data);
       const errors = await validate(dto, {
@@ -32,6 +36,19 @@ export class TicketPurchasedConsumer {
       });
       if (errors.length > 0)
         throw new PermanentMessageError('INVALID_PURCHASE_PAYLOAD');
+      if (rawVersion === 2) {
+        if (
+          typeof dto.ticketCount !== 'number' ||
+          !Number.isInteger(dto.ticketCount) ||
+          dto.ticketCount <= 0 ||
+          typeof dto.vipTicketCount !== 'number' ||
+          !Number.isInteger(dto.vipTicketCount) ||
+          dto.vipTicketCount < 0 ||
+          dto.vipTicketCount > dto.ticketCount
+        ) {
+          throw new PermanentMessageError('INVALID_PURCHASE_PAYLOAD');
+        }
+      }
       await this.loyaltyService.processTicketPurchase(dto);
     });
   }

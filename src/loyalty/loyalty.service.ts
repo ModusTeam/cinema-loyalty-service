@@ -339,23 +339,61 @@ export class LoyaltyService {
   }
 
   async processTicketPurchase(msg: TicketPurchasedDto): Promise<void> {
-    // Bind only v1 business facts. Delivery metadata and recipient details can change.
+    const effectiveSchemaVersion = msg.schemaVersion ?? 1;
+    if (effectiveSchemaVersion !== 1 && effectiveSchemaVersion !== 2) {
+      throw new PermanentMessageError('INVALID_PURCHASE_PAYLOAD');
+    }
+    if (effectiveSchemaVersion === 2) {
+      if (
+        typeof msg.ticketCount !== 'number' ||
+        !Number.isInteger(msg.ticketCount) ||
+        msg.ticketCount <= 0 ||
+        typeof msg.vipTicketCount !== 'number' ||
+        !Number.isInteger(msg.vipTicketCount) ||
+        msg.vipTicketCount < 0 ||
+        msg.vipTicketCount > msg.ticketCount
+      ) {
+        throw new PermanentMessageError('INVALID_PURCHASE_PAYLOAD');
+      }
+    }
+
+    // Bind only business facts. Delivery metadata and recipient details can change.
+    // v1 fingerprint preserves exact legacy hash; v2 binds composition fields.
     const purchaseFingerprint = createHash('sha256')
       .update(
-        JSON.stringify([
-          1,
-          msg.userId.toLowerCase(),
-          msg.orderId.toLowerCase(),
-          msg.totalAmount,
-          msg.ticketAmount,
-          msg.foodAmount,
-          msg.paidAmount,
-          msg.pointsUsed,
-          msg.eventType,
-          msg.seatClass,
-          msg.ticketCount,
-          msg.purchasedAt,
-        ]),
+        JSON.stringify(
+          effectiveSchemaVersion === 1
+            ? [
+                1,
+                msg.userId.toLowerCase(),
+                msg.orderId.toLowerCase(),
+                msg.totalAmount,
+                msg.ticketAmount,
+                msg.foodAmount,
+                msg.paidAmount,
+                msg.pointsUsed,
+                msg.eventType,
+                msg.seatClass,
+                msg.ticketCount,
+                msg.purchasedAt,
+              ]
+            : [
+                2,
+                msg.userId.toLowerCase(),
+                msg.orderId.toLowerCase(),
+                msg.totalAmount,
+                msg.ticketAmount,
+                msg.foodAmount,
+                msg.paidAmount,
+                msg.pointsUsed,
+                msg.eventType,
+                msg.seatClass,
+                msg.ticketCount,
+                msg.vipTicketCount,
+                msg.sessionId?.toLowerCase() ?? null,
+                msg.purchasedAt,
+              ],
+        ),
       )
       .digest('hex');
     try {
@@ -444,6 +482,41 @@ export class LoyaltyService {
         await trx.processedEvent.create({
           data: { eventId: msg.eventId, purchaseFingerprint },
         });
+
+        if (effectiveSchemaVersion === 2) {
+          const existingComposition =
+            await trx.purchaseCompositionFact.findUnique({
+              where: { orderId: msg.orderId },
+            });
+          if (existingComposition) {
+            const sameFact =
+              existingComposition.eventId.toLowerCase() ===
+                msg.eventId.toLowerCase() &&
+              existingComposition.userId.toLowerCase() ===
+                msg.userId.toLowerCase() &&
+              existingComposition.ticketCount === msg.ticketCount &&
+              existingComposition.vipTicketCount === msg.vipTicketCount;
+            if (!sameFact) {
+              throw new PermanentMessageError(
+                'PURCHASE_IDEMPOTENCY_CONFLICT',
+                ERROR_MESSAGES.IDEMPOTENCY_CONFLICT,
+              );
+            }
+          } else {
+            await trx.purchaseCompositionFact.create({
+              data: {
+                eventId: msg.eventId,
+                orderId: msg.orderId,
+                userId: msg.userId,
+                sessionId: msg.sessionId ?? null,
+                schemaVersion: 2,
+                ticketCount: msg.ticketCount!,
+                vipTicketCount: msg.vipTicketCount!,
+                purchasedAt: new Date(msg.purchasedAt),
+              },
+            });
+          }
+        }
 
         if (pointsEarned > 0) {
           this.logger.log(

@@ -471,3 +471,40 @@ model PointExpiryEntry {
   @@unique([userId, operationId, bucket])
   @@map("point_expiry_entries")
 }
+
+// Passive v2 purchase composition fact (T017): no target VIP/BULK grants until completion.
+model PurchaseCompositionFact {
+  eventId        String   @id @map("event_id") @db.Uuid
+  orderId        String   @unique @map("order_id") @db.Uuid
+  userId         String   @map("user_id") @db.Uuid
+  sessionId      String?  @map("session_id") @db.Uuid
+  schemaVersion  Int      @map("schema_version")
+  ticketCount    Int      @map("ticket_count")
+  vipTicketCount Int      @map("vip_ticket_count")
+  purchasedAt    DateTime @map("purchased_at") @db.Timestamptz(3)
+  receivedAt     DateTime @default(now()) @map("received_at") @db.Timestamptz(3)
+
+  @@index([userId, sessionId])
+  @@map("purchase_composition_facts")
+}
+
+// Passive RefundConfirmedV1 fact (T018): stored without mutating balance, ledger, or GOLD.
+model RefundConfirmedFact {
+  eventId           String   @id @map("event_id") @db.Uuid
+  refundOperationId String   @unique @map("refund_operation_id") @db.Uuid
+  orderId           String   @map("order_id") @db.Uuid
+  purchaseId        String   @map("purchase_id") @db.Uuid
+  userId            String   @map("user_id") @db.Uuid
+  sessionId         String   @map("session_id") @db.Uuid
+  schemaVersion     Int      @map("schema_version")
+  paidAmount        Decimal  @map("paid_amount") @db.Decimal(18, 2)
+  currency          String?  @db.VarChar(3)
+  confirmedAtUtc    DateTime @map("confirmed_at_utc") @db.Timestamptz(3)
+  fingerprint       String   @db.VarChar(64)
+  purchaseKnown     Boolean  @default(false) @map("purchase_known")
+  receivedAt        DateTime @default(now()) @map("received_at") @db.Timestamptz(3)
+
+  @@index([orderId])
+  @@index([userId, sessionId])
+  @@map("refund_confirmed_facts")
+}

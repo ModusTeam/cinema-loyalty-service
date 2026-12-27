@@ -14,7 +14,8 @@ type Operation =
   | 'TicketPurchased'
   | 'UserDateOfBirthSet'
   | 'CustomerFactsChanged'
-  | 'SessionCompleted';
+  | 'SessionCompleted'
+  | 'RefundConfirmed';
 interface DeliveryState {
   id: string;
   attempts: number;
