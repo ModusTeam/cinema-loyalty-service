@@ -921,6 +921,10 @@ it('preserves the nullable binding pair without backfilling standalone restorati
 });
 it('keeps active RefundPoints on its legacy projection-only compensation path', async () => {
   await checkout();
+  await prisma.loyaltyProfile.update({
+    where: { userId },
+    data: { balanceExpiresAt: new Date('2090-01-01T00:00:00Z') },
+  });
   const module = await Test.createTestingModule({
     providers: [
       LoyaltyExpirationService,

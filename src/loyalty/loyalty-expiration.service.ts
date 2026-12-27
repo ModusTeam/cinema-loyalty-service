@@ -20,10 +20,9 @@ import {
   replayPointCommand,
   claimPointCommand,
 } from './point-command-idempotency';
-import {
-  ERROR_MESSAGES,
-  TRANSACTION_DESCRIPTIONS,
-} from './constants/loyalty.constants';
+import { ERROR_MESSAGES } from './constants/loyalty.constants';
+import { advanceStatsYear } from './annual-stats';
+import { expireLockedBalance } from './profile-expiry';
 
 @Injectable()
 export class LoyaltyExpirationService {
@@ -55,7 +54,7 @@ export class LoyaltyExpirationService {
         where: {
           ...(lastSeenId ? { id: { lt: lastSeenId } } : {}),
           balance: { gt: 0 },
-          balanceExpiresAt: { gte: now, lte: thirtyDaysFromNow },
+          balanceExpiresAt: { gt: now, lte: thirtyDaysFromNow },
           OR: [
             { lastExpiryNotificationAt: null },
             { lastExpiryNotificationAt: { lt: notifiedBefore } },
@@ -127,28 +126,7 @@ export class LoyaltyExpirationService {
           const profile = await tx.loyaltyProfile.findUnique({
             where: { userId: candidate.userId },
           });
-          if (
-            !profile ||
-            profile.balance <= 0 ||
-            !profile.balanceExpiresAt ||
-            profile.balanceExpiresAt > now
-          ) {
-            return false;
-          }
-          await tx.loyaltyProfile.update({
-            where: { id: profile.id },
-            data: { balance: 0 },
-          });
-          await tx.pointsTransaction.create({
-            data: {
-              userId: profile.userId,
-              type: PointsTransactionType.EXPIRE,
-              points: -profile.balance,
-              balanceAfter: 0,
-              description: TRANSACTION_DESCRIPTIONS.POINTS_EXPIRED,
-            },
-          });
-          return true;
+          return profile ? expireLockedBalance(tx, profile, now) : false;
         });
         if (expired) total += 1;
       }
@@ -167,7 +145,17 @@ export class LoyaltyExpirationService {
 
   async resetAnnualStats(
     onProgress?: (processedTotal: number) => Promise<void>,
+    year = new Date().getUTCFullYear(),
   ): Promise<void> {
+    if (!Number.isInteger(year) || year > new Date().getUTCFullYear())
+      throw new Error('Invalid annual reset period');
+    if (
+      await this.prisma.loyaltyProfile.findFirst({
+        where: { statsYear: null },
+        select: { id: true },
+      })
+    )
+      throw new Error('Annual stats period requires reconciliation');
     let lastSeenId: string | undefined;
     let total = 0;
 
@@ -175,7 +163,7 @@ export class LoyaltyExpirationService {
       const batch = await this.prisma.loyaltyProfile.findMany({
         where: {
           ...(lastSeenId ? { id: { lt: lastSeenId } } : {}),
-          OR: [{ yearPoints: { gt: 0 } }, { yearVisits: { gt: 0 } }],
+          statsYear: { lt: year },
         },
         select: { id: true, userId: true },
         take: BATCH_SIZE,
@@ -186,16 +174,13 @@ export class LoyaltyExpirationService {
       lastSeenId = batch[batch.length - 1]?.id;
 
       for (const profile of batch) {
-        await withTransactionRetry(this.prisma, async (tx) => {
-          if (!(await lockLoyaltyProfile(tx, profile.userId))) return;
-          await tx.loyaltyProfile.updateMany({
-            where: { id: profile.id },
-            data: { yearPoints: 0, yearVisits: 0 },
-          });
+        const changed = await withTransactionRetry(this.prisma, async (tx) => {
+          if (!(await lockLoyaltyProfile(tx, profile.userId))) return false;
+          return advanceStatsYear(tx, profile.userId, year);
         });
+        if (changed) total += 1;
       }
 
-      total += batch.length;
       if (onProgress) await onProgress(total);
     } while (lastSeenId);
 
@@ -334,6 +319,15 @@ export class LoyaltyExpirationService {
             errorMessage: ERROR_MESSAGES.REFUND_AMOUNT_MISMATCH,
           };
 
+        const now = new Date();
+        if (!profile.balanceExpiresAt || profile.balanceExpiresAt <= now) {
+          await expireLockedBalance(trx, profile, now);
+          return {
+            success: false,
+            balanceAfter: 0,
+            errorMessage: ERROR_MESSAGES.REFUND_RECONCILIATION,
+          };
+        }
         const newBalance = profile.balance - debit.points;
         const racedReplay = await claimPointCommand(trx, command, newBalance);
         if (racedReplay) return racedReplay;

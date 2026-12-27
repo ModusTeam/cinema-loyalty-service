@@ -9,8 +9,10 @@ import { LoyaltyCalculatorService } from '../loyalty/loyalty-calculator.service'
 import { OutboxEventType, AggregateType } from '../loyalty/enums/loyalty.enums';
 import { RpcException } from '@nestjs/microservices';
 import { GrpcStatus } from 'src/common/grpc-status';
-import { LoyaltyMapper } from 'src/utils/loyalty.mapper';
 import { Prisma, Tier } from 'src/generated/prisma/client';
+
+import { currentStatsProfile } from './annual-stats';
+import { availableBalance, expireLockedBalance } from './profile-expiry';
 
 function adminPagination(limit = 50, skip = 0): { take: number; skip: number } {
   const take = limit === 0 ? 50 : limit;
@@ -44,13 +46,18 @@ export class AdminLoyaltyService {
       where: { userId },
       create: { userId },
       update: {},
-      select: { balance: true, tier: true, lifetimePoints: true },
+      select: {
+        balance: true,
+        balanceExpiresAt: true,
+        tier: true,
+        lifetimePoints: true,
+      },
     });
 
     return {
-      balance: profile.balance,
+      balance: availableBalance(profile),
       lifetimePoints: profile.lifetimePoints,
-      tier: LoyaltyMapper.toGrpcTier(profile.tier),
+      tier: profile.tier,
     };
   }
 
@@ -84,6 +91,7 @@ export class AdminLoyaltyService {
     adminId: string,
     points: number,
     reason: string,
+    operationId?: string,
   ) {
     if (points === 0) {
       throw new RpcException({
@@ -94,12 +102,32 @@ export class AdminLoyaltyService {
 
     try {
       const result = await withTransactionRetry(this.prisma, async (tx) => {
+        if (operationId) {
+          // A key must also serialize attempts targeting different profiles.
+          await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${operationId}, 0))`;
+          const prior = await tx.adminAdjustment.findUnique({
+            where: { operationId },
+          });
+          if (prior) {
+            if (
+              prior.userId !== userId.toLowerCase() ||
+              prior.adminId !== adminId ||
+              prior.points !== points ||
+              prior.reason !== reason
+            ) {
+              throw new RpcException({
+                code: GrpcStatus.ALREADY_EXISTS,
+                message: 'Operation parameters conflict.',
+              });
+            }
+            return prior;
+          }
+        }
         await lockLoyaltyProfile(tx, userId, true);
-        const profile = await tx.loyaltyProfile.findUniqueOrThrow({
-          where: { userId },
-        });
+        const profile = await currentStatsProfile(tx, userId);
 
-        if (profile.balance + points < 0) {
+        const expired = await expireLockedBalance(tx, profile);
+        if ((expired ? 0 : profile.balance) + points < 0) {
           throw new RpcException({
             code: GrpcStatus.INVALID_ARGUMENT,
             message: 'Insufficient points for deduction.',
@@ -165,12 +193,25 @@ export class AdminLoyaltyService {
           );
         }
 
+        if (operationId) {
+          await tx.adminAdjustment.create({
+            data: {
+              operationId,
+              userId,
+              adminId,
+              points,
+              reason,
+              balance: updatedProfile.balance,
+              tier: updatedProfile.tier,
+            },
+          });
+        }
         return updatedProfile;
       });
 
       return {
         userId: result.userId,
-        tier: LoyaltyMapper.toGrpcTier(result.tier),
+        tier: result.tier,
         balance: result.balance,
         success: true,
       };
@@ -192,14 +233,14 @@ export class AdminLoyaltyService {
   async getUsersGrpc(
     limit: number = 50,
     skip: number = 0,
-    tierFilter?: string,
+    tierFilter?: Tier | '',
     userIds?: string[],
   ) {
     const pagination = adminPagination(limit, skip);
     const whereClause: Prisma.LoyaltyProfileWhereInput = {};
 
     if (tierFilter) {
-      whereClause.tier = tierFilter as Tier;
+      whereClause.tier = tierFilter;
     }
 
     if (userIds && userIds.length > 0) {
@@ -218,8 +259,8 @@ export class AdminLoyaltyService {
     return {
       profiles: profiles.map((p) => ({
         userId: p.userId,
-        tier: LoyaltyMapper.toGrpcTier(p.tier),
-        balance: p.balance,
+        tier: p.tier,
+        balance: availableBalance(p),
         lifetimePoints: p.lifetimePoints,
       })),
       totalCount,
@@ -234,6 +275,7 @@ export class AdminLoyaltyService {
         const profile = await tx.loyaltyProfile.findUniqueOrThrow({
           where: { userId },
         });
+        await expireLockedBalance(tx, profile);
         if (profile.tier === 'GOLD') {
           throw new RpcException({
             code: GrpcStatus.ALREADY_EXISTS,
@@ -272,7 +314,7 @@ export class AdminLoyaltyService {
 
     return {
       userId: updatedProfile.userId,
-      newTier: LoyaltyMapper.toGrpcTier(updatedProfile.tier),
+      newTier: updatedProfile.tier,
       success: true,
     };
   }

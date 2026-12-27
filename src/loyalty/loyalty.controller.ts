@@ -4,6 +4,8 @@ import {
   goldRequestSchema,
   discountRequestSchema,
   adminUsersRequestSchema,
+  adminAdjustmentSchema,
+  type AdminUsersRequest,
 } from '../common/grpc-request.pipe';
 import { GrpcExceptionFilter } from '../common/grpc-exception.filter';
 import {
@@ -23,6 +25,7 @@ import type {
   GetBalanceRequest,
   GetFullProfileRequest,
   RefundPointsRequest,
+  ResolveCheckoutDebitRequest,
   RollbackGoldUpgradeRequest,
   UseGoldUpgradeRequest,
 } from './interfaces/loyalty-request.interface';
@@ -79,6 +82,17 @@ export class LoyaltyController {
       data.amount,
       data.orderId,
       data.idempotencyKey,
+    );
+  }
+
+  @GrpcMethod('LoyaltyService', 'ResolveCheckoutDebit')
+  resolveCheckoutDebit(data: ResolveCheckoutDebitRequest) {
+    return this.loyaltyService.resolveCheckoutDebit(
+      data.userId,
+      data.orderId,
+      data.amount,
+      data.idempotencyKey,
+      Boolean(data.closeIfAbsent),
     );
   }
 
@@ -141,8 +155,9 @@ export class LoyaltyController {
 
   @GrpcMethod('LoyaltyService', 'ModifyUserPoints')
   async modifyUserPoints(
-    @Payload(new GrpcRequestPipe(userRequestSchema))
+    @Payload(new GrpcRequestPipe(adminAdjustmentSchema))
     data: {
+      operationId?: string;
       userId: string;
       adminId: string;
       points: number;
@@ -154,6 +169,7 @@ export class LoyaltyController {
       data.adminId,
       data.points,
       data.reason,
+      data.operationId,
     );
   }
 
@@ -163,9 +179,7 @@ export class LoyaltyController {
     data: {
       limit?: number;
       skip?: number;
-      tierFilter?: string;
-      userIds?: string[];
-    },
+    } & AdminUsersRequest,
   ) {
     return this.adminLoyaltyService.getUsersGrpc(
       data.limit ?? 50,

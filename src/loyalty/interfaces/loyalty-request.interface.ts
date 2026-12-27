@@ -10,6 +10,13 @@ export interface DeductPointsRequest {
   orderId: string;
   idempotencyKey: string;
 }
+export interface ResolveCheckoutDebitRequest {
+  userId: string;
+  orderId: string;
+  amount: number;
+  idempotencyKey: string;
+  closeIfAbsent?: boolean;
+}
 export interface UseGoldUpgradeRequest {
   userId: string;
   orderId: string;

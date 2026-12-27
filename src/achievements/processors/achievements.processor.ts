@@ -1,3 +1,4 @@
+import { addYears, expireLockedBalance } from 'src/loyalty/profile-expiry';
 import { Processor, WorkerHost } from '@nestjs/bullmq';
 import { Logger } from '@nestjs/common';
 import { Job } from 'bullmq';
@@ -188,10 +189,16 @@ export class AchievementsProcessor extends WorkerHost {
         return;
       }
 
+      const profile = await tx.loyaltyProfile.findUniqueOrThrow({
+        where: { userId },
+      });
+      const now = new Date();
+      await expireLockedBalance(tx, profile, now);
       const updatedProfile = await tx.loyaltyProfile.update({
         where: { userId },
         data: {
           balance: { increment: achievement.rewardPoints },
+          balanceExpiresAt: addYears(now, 1),
           lifetimePoints: { increment: achievement.rewardPoints },
         },
       });

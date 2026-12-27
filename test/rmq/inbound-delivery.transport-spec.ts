@@ -207,6 +207,25 @@ describe('Inbound reliability on real PostgreSQL and RabbitMQ', () => {
     }
   });
 
+  it('quarantines unknown purchase versions and conflicting repeats without awarding twice', async () => {
+    const data = purchase();
+    await startWorker();
+    const unsupported = await send({ ...data, schemaVersion: 999 });
+    expect(await quarantined(unsupported.id)).toMatchObject({ attempts: 1 });
+    expect(
+      await prisma.processedEvent.findUnique({
+        where: { eventId: data.eventId },
+      }),
+    ).toBeNull();
+    await completed((await send(data)).id);
+    await completed((await send({ ...data, schemaVersion: 1 })).id);
+    const changed = await send({ ...data, paidAmount: 999 });
+    expect(await quarantined(changed.id)).toMatchObject({ attempts: 1 });
+    expect(
+      await prisma.loyaltyProfile.findUniqueOrThrow({ where: { userId } }),
+    ).toMatchObject({ balance: 25, yearVisits: 1 });
+  });
+
   function purchase(amount = 25) {
     return {
       eventId: randomUUID(),

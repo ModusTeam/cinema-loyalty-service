@@ -1,3 +1,4 @@
+import { addYears } from './profile-expiry';
 import { Injectable } from '@nestjs/common';
 import { Tier } from 'src/generated/prisma/enums';
 import { EventType } from './enums/event-type.enum';
@@ -49,17 +50,7 @@ export class LoyaltyCalculatorService {
   }
 
   public addYears(date: Date, years: number): Date {
-    const result = new Date(date);
-    const targetYear = result.getFullYear() + years;
-    const targetMonth = result.getMonth();
-
-    result.setFullYear(targetYear);
-
-    if (result.getMonth() !== targetMonth) {
-      result.setDate(0);
-    }
-
-    return result;
+    return addYears(date, years);
   }
 
   public isBirthdayWeek(birthdayDate: Date | null): boolean {

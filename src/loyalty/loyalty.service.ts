@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { Injectable, Logger } from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service';
 import {
@@ -15,11 +16,15 @@ import {
   DeductPointsResponse,
   GetBalanceResponse,
   GetFullProfileResponse,
+  GrpcCheckoutDebitResolutionStatus,
+  ResolveCheckoutDebitResponse,
   RollbackGoldUpgradeResponse,
   UseGoldUpgradeResponse,
 } from './interfaces/loyalty-response.interface';
 import { LoyaltyMapper } from 'src/utils/loyalty.mapper';
 import { LoyaltyCalculatorService } from './loyalty-calculator.service';
+import { currentStatsProfile } from './annual-stats';
+import { availableBalance, expireLockedBalance } from './profile-expiry';
 import { PointsTransactionType } from './events/points-transaction-type.enum';
 import { AchievementsService } from 'src/achievements/achievements.service';
 import { AchievementAction } from 'src/achievements/enums/achievement-action.enum';
@@ -39,6 +44,7 @@ import {
   parsePointCommand,
   replayPointCommand,
   claimPointCommand,
+  resolveCheckoutDebitCommand,
 } from './point-command-idempotency';
 import {
   getUtcLocalYear,
@@ -78,6 +84,7 @@ export class LoyaltyService {
       update: {},
       select: {
         balance: true,
+        balanceExpiresAt: true,
         lifetimePoints: true,
         yearPoints: true,
         tier: true,
@@ -85,7 +92,7 @@ export class LoyaltyService {
     });
 
     return {
-      balance: profile.balance,
+      balance: availableBalance(profile),
       lifetimePoints: profile.lifetimePoints,
       yearPoints: profile.yearPoints,
       tier: LoyaltyMapper.toGrpcTier(profile.tier),
@@ -102,7 +109,7 @@ export class LoyaltyService {
     return {
       userId: profile.userId,
       tier: LoyaltyMapper.toGrpcTier(profile.tier),
-      balance: profile.balance,
+      balance: availableBalance(profile),
       lifetimePoints: profile.lifetimePoints,
       yearPoints: profile.yearPoints,
       yearVisits: profile.yearVisits,
@@ -160,6 +167,13 @@ export class LoyaltyService {
           });
         }
 
+        if (await expireLockedBalance(trx, profile)) {
+          return {
+            success: false,
+            balanceAfter: 0,
+            errorMessage: ERROR_MESSAGES.INSUFFICIENT_POINTS,
+          };
+        }
         if (profile.balance < amount) {
           return {
             success: false,
@@ -204,6 +218,49 @@ export class LoyaltyService {
 
       return {
         success: false,
+        balanceAfter: 0,
+        errorMessage: ERROR_MESSAGES.INTERNAL_ERROR,
+      };
+    }
+  }
+
+  async resolveCheckoutDebit(
+    userId: string,
+    orderId: string,
+    amount: number,
+    idempotencyKey: string,
+    closeIfAbsent = false,
+  ): Promise<ResolveCheckoutDebitResponse> {
+    const command = parsePointCommand({
+      operation: 'DEDUCT',
+      userId,
+      orderId,
+      amount,
+      idempotencyKey,
+    });
+    if (!command) {
+      return {
+        status: GrpcCheckoutDebitResolutionStatus.CONFLICT,
+        balanceAfter: 0,
+        errorMessage: ERROR_MESSAGES.INVALID_POINT_COMMAND,
+      };
+    }
+
+    try {
+      return await withTransactionRetry(this.prisma, async (trx) => {
+        await lockLoyaltyProfile(trx, command.userId);
+        return resolveCheckoutDebitCommand(trx, command, closeIfAbsent);
+      });
+    } catch (error: unknown) {
+      if (error instanceof RpcException) throw error;
+
+      const message = error instanceof Error ? error.message : String(error);
+      this.logger.error(
+        `ResolveCheckoutDebit failed for user ${userId}, order ${orderId}: ${message}`,
+      );
+
+      return {
+        status: GrpcCheckoutDebitResolutionStatus.UNRESOLVED,
         balanceAfter: 0,
         errorMessage: ERROR_MESSAGES.INTERNAL_ERROR,
       };
@@ -273,6 +330,25 @@ export class LoyaltyService {
   }
 
   async processTicketPurchase(msg: TicketPurchasedDto): Promise<void> {
+    // Bind only v1 business facts. Delivery metadata and recipient details can change.
+    const purchaseFingerprint = createHash('sha256')
+      .update(
+        JSON.stringify([
+          1,
+          msg.userId.toLowerCase(),
+          msg.orderId.toLowerCase(),
+          msg.totalAmount,
+          msg.ticketAmount,
+          msg.foodAmount,
+          msg.paidAmount,
+          msg.pointsUsed,
+          msg.eventType,
+          msg.seatClass,
+          msg.ticketCount,
+          msg.purchasedAt,
+        ]),
+      )
+      .digest('hex');
     try {
       await withTransactionRetry(this.prisma, async (trx) => {
         await lockLoyaltyProfile(trx, msg.userId, true);
@@ -281,7 +357,12 @@ export class LoyaltyService {
         });
 
         if (alreadyProcessed) {
-          if (alreadyProcessed.operation !== null)
+          // Older rows have no fingerprint. Preserve their original deduplication.
+          if (
+            alreadyProcessed.operation !== null ||
+            (alreadyProcessed.purchaseFingerprint != null &&
+              alreadyProcessed.purchaseFingerprint !== purchaseFingerprint)
+          )
             throw new PermanentMessageError(
               'PURCHASE_IDEMPOTENCY_CONFLICT',
               ERROR_MESSAGES.IDEMPOTENCY_CONFLICT,
@@ -290,9 +371,7 @@ export class LoyaltyService {
           return;
         }
 
-        const profile = await trx.loyaltyProfile.findUniqueOrThrow({
-          where: { userId: msg.userId },
-        });
+        const profile = await currentStatsProfile(trx, msg.userId);
         const pointsUsed = await this.resolvePointsUsedForOrder(msg, trx);
         const multiplier = this.calculator.resolveMultiplier(
           profile,
@@ -302,7 +381,8 @@ export class LoyaltyService {
         const pointsEarned =
           pointsUsed > 0 ? 0 : Math.floor(actualAmountToReward * multiplier);
 
-        const newBalance = profile.balance + pointsEarned;
+        const expired = await expireLockedBalance(trx, profile);
+        const newBalance = (expired ? 0 : profile.balance) + pointsEarned;
         const newLifetime = profile.lifetimePoints + pointsEarned;
         const newYearPoints = profile.yearPoints + pointsEarned;
         const newYearVisits = profile.yearVisits + 1;
@@ -353,7 +433,7 @@ export class LoyaltyService {
         }
 
         await trx.processedEvent.create({
-          data: { eventId: msg.eventId },
+          data: { eventId: msg.eventId, purchaseFingerprint },
         });
 
         if (pointsEarned > 0) {
@@ -534,12 +614,12 @@ export class LoyaltyService {
   ): Promise<CalculateDiscountResponse> {
     const profile = await this.prisma.loyaltyProfile.findUnique({
       where: { userId },
-      select: { balance: true },
+      select: { balance: true, balanceExpiresAt: true },
     });
 
     const pointsToDeduct = Math.floor(
       Math.min(
-        profile?.balance ?? 0,
+        profile ? availableBalance(profile) : 0,
         orderAmount * LOYALTY_RULES.MAX_DISCOUNT_FRACTION,
       ),
     );
@@ -706,11 +786,13 @@ export class LoyaltyService {
       return { status: 'not_birthday' };
     }
 
+    const current = await currentStatsProfile(trx, userId);
+    await expireLockedBalance(trx, current);
     const points = LOYALTY_RULES.BIRTHDAY_BONUS_POINTS;
-    const newYearPoints = profile.yearPoints + points;
+    const newYearPoints = current.yearPoints + points;
     const newTier = this.calculator.resolveNewTier(
-      profile.tier,
-      profile.yearVisits,
+      current.tier,
+      current.yearVisits,
       newYearPoints,
     );
 

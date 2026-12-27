@@ -415,6 +415,10 @@ it('requires caller-owned READ COMMITTED and an existing locked profile', async 
 it('preserves legacy debit-linked full refund and duplicate protection', async () => {
   await source();
   await run();
+  await prisma.loyaltyProfile.update({
+    where: { userId },
+    data: { balanceExpiresAt: new Date('2090-01-01T00:00:00Z') },
+  });
   const module = await Test.createTestingModule({
     providers: [
       LoyaltyExpirationService,

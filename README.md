@@ -378,7 +378,7 @@ prisma/              schema and migrations
 | PostgreSQL | required for Prisma datasource |
 | Redis | required for BullMQ |
 | RabbitMQ | required for event consumers/publishers |
-| Buf CLI | optional, for proto lint/build checks |
+| Buf CLI | fetched by the pinned Bun scripts |
 
 ## Environment
 
@@ -494,6 +494,26 @@ For local development with new migrations:
 ```bash
 bun x prisma migrate dev
 ```
+
+CinemaLoyalty owns `src/proto/loyalty/v1/loyalty.proto`. Copy it unchanged to Platform
+`src/Cinema.Infrastructure/Protos/loyalty.proto`. Update the LF digest in both CI checks
+together after Buf compatibility review. Set `MONOLITH_REPO` to the Platform checkout
+(default `../cinema-platform-back`). Use `bun run test:contracts` for both trees or
+`bun run test:contracts --standalone` for Loyalty CI with full Git history.
+
+D3 client migration (target contract, not enforced by these checks on live routes):
+keep the `/api` prefix. Migrate clients before requiring the headers. Persist one
+`Idempotency-Key` per logical reservation, checkout or admin adjustment. Send the
+confirmed quoteId on either checkout route. Retry lost responses unchanged. After
+authorization, an identical retry returns the original result or pending status.
+Changed parameters under one key conflict. Read current state via
+`GET /api/orders/{id}/status`. The POST examples in `test/idempotency.json` use
+symbolic IDs and only the fields being varied. T024 must supply valid remaining
+fields and authenticated subjects before testing HTTP.
+
+TicketPurchased accepts unversioned v1 or numeric schemaVersion 1. Preserve eventId
+on replay. Unknown versions and conflicting facts go to quarantine. Older processed
+rows without a fingerprint retain eventId-only deduplication.
 
 Validate proto files:
 
@@ -750,7 +770,7 @@ Internal / UNLICENSED.
 
 ## Admin pagination and runtime
 
-Admin transaction history and user lists enforce a maximum page size of 100 in loyalty itself. Omitted limit or protobuf `limit=0` selects 50; limits 1–100 are accepted. Negative, fractional, non-finite or over-limit values return gRPC `INVALID_ARGUMENT`. Omitted/zero skip selects 0; negative/fractional/non-finite skip is rejected. Existing filters and total counts are unchanged. Current monolith admin validators already require limit 1–100 and nonnegative skip.
+Admin transaction history and user lists enforce a maximum page size of 100 in loyalty itself. Omitted limit or protobuf `limit=0` selects 50; limits 1ï¿½100 are accepted. Negative, fractional, non-finite or over-limit values return gRPC `INVALID_ARGUMENT`. Omitted/zero skip selects 0; negative/fractional/non-finite skip is rejected. Existing filters and total counts are unchanged. Current monolith admin validators already require limit 1ï¿½100 and nonnegative skip.
 
 The production image runs compiled Node.js 22 as the existing unprivileged `node` user (UID/GID 1000). Install/build and migrations remain separate from application startup. Dist artifacts are owned by `node`; dependencies are readable without application write access. Container startup requires existing PostgreSQL/Redis/RabbitMQ configuration and schema. The image does not require privileged ports. HTTP uses a single configured CORS policy; CORS is browser response policy, not authentication or network encryption.
 

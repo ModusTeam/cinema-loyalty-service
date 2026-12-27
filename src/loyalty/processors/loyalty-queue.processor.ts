@@ -37,9 +37,14 @@ export class LoyaltyQueueProcessor extends WorkerHost {
 
       case LOYALTY_JOBS.ANNUAL_STATS_RESET:
       case LOYALTY_JOBS.LEGACY_ANNUAL_RESET:
-        await this.expirationService.resetAnnualStats(async (total) => {
-          await job.updateProgress(total);
-        });
+        await this.expirationService.resetAnnualStats(
+          async (total) => {
+            await job.updateProgress(total);
+          },
+          new Date(
+            job.opts.prevMillis ?? job.timestamp + (job.opts.delay ?? 0),
+          ).getUTCFullYear(),
+        );
         break;
 
       case LOYALTY_JOBS.GOLD_RESET:

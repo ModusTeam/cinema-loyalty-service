@@ -45,6 +45,7 @@ function endpoint(service, port) {
     throw new Error(`Nonlocal endpoint: ${address}`);
   return address;
 }
+run(process.execPath, ['run', 'test:contracts']);
 mkdirSync('.tmp', { recursive: true });
 for (const name of ['transports-results.json', 'transports-logs.txt']) {
   rmSync(resolve('.tmp', name), { force: true });

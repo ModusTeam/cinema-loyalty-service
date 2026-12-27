@@ -31,6 +31,20 @@ export interface DeductPointsResponse {
   errorMessage?: string;
 }
 
+export enum GrpcCheckoutDebitResolutionStatus {
+  UNSPECIFIED = 0,
+  APPLIED = 1,
+  CLOSED_WITHOUT_DEBIT = 2,
+  UNRESOLVED = 3,
+  CONFLICT = 4,
+}
+
+export interface ResolveCheckoutDebitResponse {
+  status: GrpcCheckoutDebitResolutionStatus;
+  balanceAfter: number;
+  errorMessage?: string;
+}
+
 export interface UseGoldUpgradeResponse {
   success: boolean;
   errorMessage?: string;

@@ -61,6 +61,7 @@ model LoyaltyProfile {
 
   balance        Int @default(0)
   lifetimePoints Int @default(0) @map("lifetime_points")
+  statsYear      Int? @default(dbgenerated("EXTRACT(year FROM (CURRENT_TIMESTAMP AT TIME ZONE 'UTC'::text))::integer")) @map("stats_year")
   yearPoints     Int @default(0) @map("year_points")
   yearVisits     Int @default(0) @map("year_visits")
 
@@ -80,7 +81,21 @@ model LoyaltyProfile {
   @@map("loyalty_profiles")
 }
 
+model AdminAdjustment {
+  operationId String   @id @map("operation_id") @db.VarChar(128)
+  userId      String   @map("user_id") @db.Uuid
+  adminId     String   @map("admin_id")
+  points      Int
+  reason      String
+  balance     Int
+  tier        Tier
+  createdAt   DateTime @default(now()) @map("created_at") @db.Timestamptz()
+
+  @@map("admin_adjustments")
+}
+
 model ProcessedEvent {
+  purchaseFingerprint String? @map("purchase_fingerprint") @db.VarChar(64)
   eventId          String            @id @map("event_id") @db.VarChar(128)
   processedAt      DateTime          @default(now()) @map("processed_at") @db.Timestamptz()
   operation        String?           @db.VarChar(16)

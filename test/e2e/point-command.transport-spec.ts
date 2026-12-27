@@ -176,7 +176,11 @@ describe('gRPC point commands after a lost committed response', () => {
       idempotencyKey: randomUUID(),
     };
     await prisma.loyaltyProfile.create({
-      data: { userId: request.userId, balance: 500 },
+      data: {
+        userId: request.userId,
+        balance: 500,
+        balanceExpiresAt: new Date('2090-01-01T00:00:00Z'),
+      },
     });
   });
   afterAll(async () => {

@@ -170,13 +170,31 @@ describe('Profile batch traversal on PostgreSQL', () => {
       const { candidates, excluded } = await seed(
         count,
         (index) => ({
+          statsYear: new Date().getUTCFullYear() - 1,
           yearPoints: index % 2 === 0 ? 100 + index : 0,
           yearVisits: index % 2 === 1 ? 1 + index : 0,
         }),
-        [{ yearPoints: 0, yearVisits: 0 }],
+        [
+          {
+            statsYear: new Date().getUTCFullYear(),
+            yearPoints: 7,
+            yearVisits: 1,
+          },
+        ],
       );
+      if (count > 500) {
+        await expect(
+          expiration.resetAnnualStats(() =>
+            Promise.reject(new Error('interrupted')),
+          ),
+        ).rejects.toThrow('interrupted');
+      }
       await expiration.resetAnnualStats();
-      await expectProfiles(candidates, { yearPoints: 0, yearVisits: 0 });
+      await expectProfiles(candidates, {
+        statsYear: new Date().getUTCFullYear(),
+        yearPoints: 0,
+        yearVisits: 0,
+      });
       await expectProfiles(excluded, {});
       expect(await prisma.pointsTransaction.count()).toBe(0);
     },

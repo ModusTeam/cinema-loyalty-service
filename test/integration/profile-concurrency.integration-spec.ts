@@ -5,6 +5,7 @@ import {
   describe,
   expect,
   it,
+  jest,
 } from '@jest/globals';
 import { Test, TestingModule } from '@nestjs/testing';
 import { ConfigService } from '@nestjs/config';
@@ -114,7 +115,13 @@ describe('Profile concurrency on PostgreSQL', () => {
     redisReady = true;
     enqueueHangs = false;
     queuedIds.length = 0;
-    await prisma.loyaltyProfile.create({ data: { userId, balance: 100 } });
+    await prisma.loyaltyProfile.create({
+      data: {
+        userId,
+        balance: 100,
+        balanceExpiresAt: new Date('2090-01-01T00:00:00Z'),
+      },
+    });
   });
 
   afterAll(async () => {
@@ -329,6 +336,30 @@ describe('Profile concurrency on PostgreSQL', () => {
     );
   });
 
+  it('ExpiryWithoutWorker hides stale points and credits only the new award', async () => {
+    await prisma.loyaltyProfile.update({
+      where: { userId },
+      data: { balance: 200, balanceExpiresAt: new Date(0) },
+    });
+    expect((await loyalty.getBalance(userId)).balance).toBe(0);
+    expect((await loyalty.getFullProfile(userId)).balance).toBe(0);
+    expect((await admin.getUserBalanceGrpc(userId)).balance).toBe(0);
+    expect((await loyalty.calculateDiscount(userId, 500)).pointsToDeduct).toBe(
+      0,
+    );
+    expect(await ledger()).toHaveLength(0);
+    expect(
+      (await loyalty.deductPoints(userId, 80, randomUUID(), randomUUID()))
+        .success,
+    ).toBe(false);
+    await admin.modifyPointsGrpc(userId, 'admin', 25, 'new award');
+    await expiration.expirePoints();
+    expect((await profile()).balance).toBe(25);
+    expect((await ledger()).filter((row) => row.type === 'EXPIRE')).toEqual([
+      expect.objectContaining({ points: -200, balanceAfter: 0 }),
+    ]);
+  });
+
   it('allows only one of two overlapping 80-point deductions from 100', async () => {
     const results = await overlap(
       () => loyalty.deductPoints(userId, 80, randomUUID(), randomUUID()),
@@ -541,13 +572,13 @@ describe('Profile concurrency on PostgreSQL', () => {
     await expiring;
   }
 
-  it('does not expire a top-up that extended the expiry after candidate selection', async () => {
+  it('expires only the old balance before a concurrent top-up', async () => {
     await mutateAfterExpirySelection(() =>
       loyalty.processTicketPurchase(purchase(50)),
     );
     expect(await profile()).toEqual(
       expect.objectContaining({
-        balance: 150,
+        balance: 50,
         lifetimePoints: 50,
         yearPoints: 50,
         yearVisits: 1,
@@ -557,21 +588,29 @@ describe('Profile concurrency on PostgreSQL', () => {
       Date.now(),
     );
     expect(await ledger()).toEqual([
-      expect.objectContaining({ points: 50, balanceAfter: 150 }),
+      expect.objectContaining({
+        points: -100,
+        balanceAfter: 0,
+        type: 'EXPIRE',
+      }),
+      expect.objectContaining({ points: 50, balanceAfter: 50 }),
     ]);
   });
 
-  it('expires the actual remaining balance after an overlapping deduction', async () => {
+  it('rejects a stale debit and expires exactly once during worker overlap', async () => {
     await mutateAfterExpirySelection(async () => {
       expect(
         (await loyalty.deductPoints(userId, 80, randomUUID(), randomUUID()))
           .success,
-      ).toBe(true);
+      ).toBe(false);
     });
     expect((await profile()).balance).toBe(0);
     expect(await ledger()).toEqual([
-      expect.objectContaining({ points: -80, balanceAfter: 20 }),
-      expect.objectContaining({ points: -20, balanceAfter: 0, type: 'EXPIRE' }),
+      expect.objectContaining({
+        points: -100,
+        balanceAfter: 0,
+        type: 'EXPIRE',
+      }),
     ]);
   });
 
@@ -621,6 +660,15 @@ describe('Profile concurrency on PostgreSQL', () => {
     ]);
   });
 
+  it('rejects changed purchase facts for the same event without a second effect', async () => {
+    const event = purchase(25);
+    await loyalty.processTicketPurchase(event);
+    await expect(
+      loyalty.processTicketPurchase({ ...event, paidAmount: 500 }),
+    ).rejects.toMatchObject({ code: 'PURCHASE_IDEMPOTENCY_CONFLICT' });
+    expect(await ledger()).toHaveLength(1);
+  });
+
   it('deduplicates two overlapping deductions with the same key', async () => {
     const orderId = randomUUID();
     const key = randomUUID();
@@ -649,6 +697,30 @@ describe('Profile concurrency on PostgreSQL', () => {
     );
     expect(await ledger()).toHaveLength(1);
     expect(await prisma.processedEvent.count()).toBe(1);
+  });
+
+  it('keeps debit replay but defers refunds without a valid deadline', async () => {
+    const order = randomUUID();
+    const key = randomUUID();
+    const original = await loyalty.deductPoints(userId, 80, order, key);
+    expect(original.success).toBe(true);
+    for (const balanceExpiresAt of [null, new Date(0)]) {
+      await prisma.loyaltyProfile.update({
+        where: { userId },
+        data: { balanceExpiresAt },
+      });
+      expect(await loyalty.deductPoints(userId, 80, order, key)).toEqual(
+        original,
+      );
+      const refund = await expiration.refundPoints(
+        userId,
+        80,
+        order,
+        randomUUID(),
+      );
+      expect(refund.success).toBe(false);
+      expect((await ledger()).some((row) => row.type === 'REFUND')).toBe(false);
+    }
   });
 
   it('deduplicates overlapping refunds', async () => {
@@ -720,10 +792,62 @@ describe('Profile concurrency on PostgreSQL', () => {
     expect(await prisma.processedEvent.count()).toBe(1);
   });
 
+  it('AnnualResetRetry preserves contributions already made this UTC year', async () => {
+    const year = new Date().getUTCFullYear() + 1;
+    jest.useFakeTimers({
+      now: Date.UTC(year, 0, 1, 0, 2),
+      doNotFake: [
+        'nextTick',
+        'setImmediate',
+        'clearImmediate',
+        'setTimeout',
+        'clearTimeout',
+        'setInterval',
+        'clearInterval',
+        'queueMicrotask',
+        'performance',
+        'hrtime',
+      ],
+    });
+    try {
+      await loyalty.processTicketPurchase(purchase(10));
+      jest.setSystemTime(Date.UTC(year, 0, 1, 0, 5));
+      await expiration.resetAnnualStats();
+      await expiration.resetAnnualStats();
+      expect(await profile()).toMatchObject({
+        balance: 110,
+        statsYear: year,
+        yearPoints: 10,
+        yearVisits: 1,
+      });
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  it('requires evidence before resetting unknown annual counters', async () => {
+    await prisma.loyaltyProfile.update({
+      where: { userId },
+      data: { statsYear: null, yearPoints: 17 },
+    });
+    await expect(expiration.resetAnnualStats()).rejects.toThrow(
+      'requires reconciliation',
+    );
+    expect(await profile()).toMatchObject({
+      statsYear: null,
+      yearPoints: 17,
+      balance: 100,
+    });
+  });
+
   it('does not resurrect annual counters from a stale purchase snapshot', async () => {
     await prisma.loyaltyProfile.update({
       where: { userId },
-      data: { yearPoints: 10, yearVisits: 1 },
+      data: {
+        statsYear: new Date().getUTCFullYear() - 1,
+        yearPoints: 10,
+        yearVisits: 1,
+      },
     });
     await overlap(
       () => expiration.resetAnnualStats(),
@@ -731,8 +855,13 @@ describe('Profile concurrency on PostgreSQL', () => {
     );
     const current = await profile();
     expect(current.balance).toBe(110);
-    expect([0, 10]).toContain(current.yearPoints);
-    expect(current.yearVisits).toBe(current.yearPoints === 0 ? 0 : 1);
+    expect(current.yearPoints).toBe(10);
+    expect(current.yearVisits).toBe(1);
+    await expiration.resetAnnualStats(
+      undefined,
+      new Date().getUTCFullYear() - 1,
+    );
+    expect(await profile()).toEqual(current);
     expect(await ledger()).toHaveLength(1);
   });
 

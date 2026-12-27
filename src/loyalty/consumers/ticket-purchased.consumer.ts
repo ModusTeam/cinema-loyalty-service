@@ -23,6 +23,9 @@ export class TicketPurchasedConsumer {
     await this.deliveries.handle('TicketPurchased', data, ctx, async () => {
       if (typeof data !== 'object' || data === null || Array.isArray(data))
         throw new PermanentMessageError('INVALID_PURCHASE_PAYLOAD');
+      // Unversioned producers use the original v1 contract.
+      if ('schemaVersion' in data && data.schemaVersion !== 1)
+        throw new PermanentMessageError('INVALID_PURCHASE_PAYLOAD');
       const dto = plainToInstance(TicketPurchasedDto, data);
       const errors = await validate(dto, {
         validationError: { target: false, value: false },

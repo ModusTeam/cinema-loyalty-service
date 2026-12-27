@@ -263,6 +263,7 @@ describe('Hybrid application gRPC boundaries on a real loopback transport', () =
       'external-admin-identity',
       1,
       'fixture',
+      undefined,
     );
   });
   it.each([

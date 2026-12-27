@@ -20,6 +20,7 @@ import { INJECTION_TOKENS } from 'src/loyalty/constants/loyalty.constants';
 import { EventType } from 'src/loyalty/enums/event-type.enum';
 import { AchievementsProcessor } from 'src/achievements/processors/achievements.processor';
 import { AchievementAction } from 'src/achievements/enums/achievement-action.enum';
+import { GrpcCheckoutDebitResolutionStatus } from 'src/loyalty/interfaces/loyalty-response.interface';
 
 type Operation = 'deduct' | 'refund';
 type Request = { userId: string; amount: number; orderId: string; key: string };
@@ -78,8 +79,16 @@ describe('Deduct/refund idempotency on PostgreSQL', () => {
     fixtureDebits.length = 0;
     await prisma.loyaltyProfile.createMany({
       data: [
-        { userId: request.userId, balance: 500 },
-        { userId: otherUserId, balance: 500 },
+        {
+          userId: request.userId,
+          balance: 500,
+          balanceExpiresAt: new Date('2090-01-01T00:00:00Z'),
+        },
+        {
+          userId: otherUserId,
+          balance: 500,
+          balanceExpiresAt: new Date('2090-01-01T00:00:00Z'),
+        },
       ],
     });
   });
@@ -521,7 +530,10 @@ describe('Deduct/refund idempotency on PostgreSQL', () => {
       });
       await prisma.loyaltyProfile.update({
         where: { userId: request.userId },
-        data: { balance: 500 },
+        data: {
+          balance: 500,
+          balanceExpiresAt: new Date('2090-01-01T00:00:00Z'),
+        },
       });
       expect((await invoke('refund')).errorMessage).toContain(
         'already been compensated',
@@ -560,7 +572,10 @@ describe('Deduct/refund idempotency on PostgreSQL', () => {
       });
       await prisma.loyaltyProfile.update({
         where: { userId: request.userId },
-        data: { balance: 500 },
+        data: {
+          balance: 500,
+          balanceExpiresAt: new Date('2090-01-01T00:00:00Z'),
+        },
       });
       expect(await invoke('refund')).toEqual({
         success: true,
@@ -637,5 +652,156 @@ describe('Deduct/refund idempotency on PostgreSQL', () => {
     expect((await profile()).balance).toBe(500);
     expect(await prisma.processedEvent.count()).toBe(0);
     expect(await effectLedgerCount()).toBe(0);
+  });
+
+  describe('ResolveCheckoutDebit (CloseVsDelayedDebit)', () => {
+    it('atomically resolves concurrent close and delayed debit into a single mutually exclusive outcome', async () => {
+      const [debitResult, resolveResult] = await overlap(
+        [request.userId],
+        () => invoke('deduct'),
+        () =>
+          loyalty.resolveCheckoutDebit(
+            request.userId,
+            request.orderId,
+            request.amount,
+            request.key,
+            true,
+          ),
+      );
+
+      if (resolveResult.status === GrpcCheckoutDebitResolutionStatus.APPLIED) {
+        expect(debitResult).toMatchObject({ success: true, balanceAfter: 420 });
+        expect(resolveResult.balanceAfter).toBe(420);
+        expect((await profile()).balance).toBe(420);
+        expect(await effectLedgerCount()).toBe(1);
+      } else {
+        expect(resolveResult.status).toBe(
+          GrpcCheckoutDebitResolutionStatus.CLOSED_WITHOUT_DEBIT,
+        );
+        expect(debitResult.success).toBe(false);
+        expect((await profile()).balance).toBe(500);
+        expect(await effectLedgerCount()).toBe(0);
+      }
+
+      // Repeat resolve and delayed debit preserve the winning outcome.
+      const repeat = await loyalty.resolveCheckoutDebit(
+        request.userId,
+        request.orderId,
+        request.amount,
+        request.key,
+        true,
+      );
+      expect(repeat).toEqual(resolveResult);
+    });
+
+    it('closes absent debit atomically, blocks late debit, and rejects parameter conflicts', async () => {
+      // Absence without closeIfAbsent is Unresolved, not proof of no debit.
+      expect(
+        await loyalty.resolveCheckoutDebit(
+          request.userId,
+          request.orderId,
+          request.amount,
+          request.key,
+          false,
+        ),
+      ).toMatchObject({
+        status: GrpcCheckoutDebitResolutionStatus.UNRESOLVED,
+      });
+
+      // Closing atomically records DEDUCT_CLOSED.
+      expect(
+        await loyalty.resolveCheckoutDebit(
+          request.userId,
+          request.orderId,
+          request.amount,
+          request.key,
+          true,
+        ),
+      ).toMatchObject({
+        status: GrpcCheckoutDebitResolutionStatus.CLOSED_WITHOUT_DEBIT,
+        balanceAfter: 0,
+      });
+
+      // Delayed debit with the same key must make 0 debits.
+      expect(await invoke('deduct')).toMatchObject({
+        success: false,
+        balanceAfter: 0,
+      });
+      expect((await profile()).balance).toBe(500);
+      expect(await effectLedgerCount()).toBe(0);
+
+      // Conflicts on amount, order, or user do not change the closed record.
+      for (const conflict of [
+        { ...request, amount: request.amount + 1 },
+        { ...request, orderId: randomUUID() },
+        { ...request, userId: otherUserId },
+      ]) {
+        expect(
+          await loyalty.resolveCheckoutDebit(
+            conflict.userId,
+            conflict.orderId,
+            conflict.amount,
+            conflict.key,
+            true,
+          ),
+        ).toMatchObject({
+          status: GrpcCheckoutDebitResolutionStatus.CONFLICT,
+        });
+      }
+    });
+
+    it('closes an absent debit even when the user profile does not exist yet', async () => {
+      const missingUser = randomUUID();
+      const missingReq = { ...request, userId: missingUser };
+      expect(
+        await loyalty.resolveCheckoutDebit(
+          missingReq.userId,
+          missingReq.orderId,
+          missingReq.amount,
+          missingReq.key,
+          true,
+        ),
+      ).toMatchObject({
+        status: GrpcCheckoutDebitResolutionStatus.CLOSED_WITHOUT_DEBIT,
+      });
+
+      await prisma.loyaltyProfile.create({
+        data: {
+          userId: missingUser,
+          balance: 500,
+          balanceExpiresAt: new Date('2090-01-01T00:00:00Z'),
+        },
+      });
+      expect(await invoke('deduct', missingReq)).toMatchObject({
+        success: false,
+        balanceAfter: 0,
+      });
+      expect((await profile(missingUser)).balance).toBe(500);
+      expect(await effectLedgerCount()).toBe(0);
+    });
+
+    it('returns Unresolved when an unlinked legacy debit exists for the order', async () => {
+      await prisma.pointsTransaction.create({
+        data: {
+          userId: request.userId,
+          orderId: request.orderId,
+          type: 'BURN_DISCOUNT',
+          points: -request.amount,
+          balanceAfter: 420,
+        },
+      });
+      expect(
+        await loyalty.resolveCheckoutDebit(
+          request.userId,
+          request.orderId,
+          request.amount,
+          request.key,
+          true,
+        ),
+      ).toMatchObject({
+        status: GrpcCheckoutDebitResolutionStatus.UNRESOLVED,
+      });
+      expect(await prisma.processedEvent.count()).toBe(0);
+    });
   });
 });
