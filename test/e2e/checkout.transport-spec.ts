@@ -163,8 +163,27 @@ describe('Monolith HTTP → loyalty gRPC/RabbitMQ → achievement delivery', () 
         }),
       ],
     );
-    token = localToken(userId);
+    token = localToken(userId, 'User');
   });
+
+  async function prepareDemoPaymentDecline(
+    declineReasonCode = 'INSUFFICIENT_FUNDS',
+  ): Promise<void> {
+    const adminJwt = localToken(randomUUID(), 'Admin');
+    const res = await fetch(
+      required('E2E_MONOLITH_URL') + '/demo/payments/control/prepare',
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${adminJwt}`,
+        },
+        body: JSON.stringify({ behavior: 'Decline', declineReasonCode }),
+        signal: AbortSignal.timeout(10000),
+      },
+    );
+    expect(res.ok).toBe(true);
+  }
 
   function localToken(subject: string, role?: string): string {
     const header = Buffer.from(
@@ -495,6 +514,7 @@ describe('Monolith HTTP → loyalty gRPC/RabbitMQ → achievement delivery', () 
       'EX',
       600,
     );
+    await prepareDemoPaymentDecline('INSUFFICIENT_FUNDS');
     const response = await fetch(required('E2E_MONOLITH_URL') + '/api/orders', {
       method: 'POST',
       headers: {
@@ -504,7 +524,7 @@ describe('Monolith HTTP → loyalty gRPC/RabbitMQ → achievement delivery', () 
       body: JSON.stringify({
         sessionId,
         seatIds: [seats[2]],
-        paymentToken: 'test_fail_token',
+        paymentToken: 'demo_opaque_token',
         useLoyaltyPoints: true,
         applyGoldUpgrade: false,
       }),
@@ -653,6 +673,7 @@ describe('Monolith HTTP → loyalty gRPC/RabbitMQ → achievement delivery', () 
       'EX',
       600,
     );
+    await prepareDemoPaymentDecline('CARD_DECLINED');
     const response = await fetch(required('E2E_MONOLITH_URL') + '/api/orders', {
       method: 'POST',
       headers: {
@@ -662,7 +683,7 @@ describe('Monolith HTTP → loyalty gRPC/RabbitMQ → achievement delivery', () 
       body: JSON.stringify({
         sessionId,
         seatIds: [seats[3]],
-        paymentToken: 'test_fail_token',
+        paymentToken: 'demo_opaque_token',
         useLoyaltyPoints: false,
         applyGoldUpgrade: true,
       }),
