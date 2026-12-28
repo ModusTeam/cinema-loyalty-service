@@ -8,6 +8,7 @@
   "license": "UNLICENSED",
   "scripts": {
     "build": "nest build",
+    "demo:import-facts": "bun src/tools/import-demo-facts.ts",
     "buf:lint": "bun x --package @bufbuild/buf@1.76.0 buf lint src/proto",
     "buf:build": "bun x --package @bufbuild/buf@1.76.0 buf build src/proto",
     "buf:breaking": "bun x --package @bufbuild/buf@1.76.0 buf breaking src/proto --against",

@@ -42,6 +42,12 @@ export function replayConfig() {
 }
 export type ReplayConfiguration = ReturnType<typeof replayConfig>;
 
+export function demoFactsConfig() {
+  if (!['development', 'test'].includes(process.env.NODE_ENV ?? ''))
+    throw new Error('DEMO_ENVIRONMENT_REQUIRED');
+  return customerFactsMaintenanceConfig();
+}
+
 export function customerFactsMaintenanceConfig() {
   return parseEnvironment(
     replayEnvSchema.pick({ DATABASE_URL: true }),
