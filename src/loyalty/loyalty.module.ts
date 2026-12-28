@@ -28,6 +28,7 @@ import { AdminLoyaltyService } from './admin-loyalty.service';
 import { RmqDeliveryService } from './consumers/rmq-delivery.service';
 import { SessionCompletionService } from './session-completion.service';
 import { SessionCompletedConsumer } from './consumers/session-completed.consumer';
+import { RewardSnapshotService } from 'src/loyalty/reward-snapshot.service';
 import { RefundFactsService } from './refund-facts.service';
 import { RefundConfirmedConsumer } from './consumers/refund-confirmed.consumer';
 
@@ -69,6 +70,7 @@ import { RefundConfirmedConsumer } from './consumers/refund-confirmed.consumer';
     CustomerFactsService,
     SessionCompletionService,
     RefundFactsService,
+    RewardSnapshotService,
     LoyaltyExpirationService,
     LoyaltySchedulerProducer,
     LoyaltyQueueProcessor,

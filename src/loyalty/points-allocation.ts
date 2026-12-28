@@ -137,8 +137,8 @@ async function requireReadCommitted(
 
 /** Shared SQL policy for redemption and reads; windowing bounds every projection read. */
 function sourceAvailabilitySql(
-  userId: string,
-  decisionAt: Date,
+  userId: string | Prisma.Sql,
+  decisionAt: Date | Prisma.Sql,
   window?: { afterSourceId?: string; limit: number },
 ): Prisma.Sql {
   return Prisma.sql`WITH buckets AS (
@@ -299,6 +299,7 @@ async function redeemPointsAt(
   command: RedeemPoints,
   decisionAt?: Date,
   binding?: { checkoutDebitId: string; commandEventId: string },
+  revokedSource?: string,
 ): Promise<RedemptionResult> {
   const existing = await tx.$queryRaw<
     RedemptionRow[]
@@ -335,7 +336,7 @@ async function redeemPointsAt(
     Array<{ sourceId: string; available: number; extended: boolean }>
   >(Prisma.sql`SELECT "sourceId", available, "extendedAvailable" > 0 AS extended
     FROM (${sourceAvailabilitySql(command.userId, spentAt)}) availability
-    WHERE available > 0 ORDER BY "effectiveExpiry", "sourceId"`);
+    WHERE available > 0 ${revokedSource ? Prisma.sql`AND "sourceId"=${revokedSource}::uuid` : Prisma.empty} ORDER BY "effectiveExpiry", "sourceId"`);
   let needed = command.amount;
   const funding: Array<{
     sourceId: string;
@@ -675,6 +676,282 @@ export async function expirePointsBatch(
   };
 }
 
+export interface PointExpiryLedgerEntry extends PointExpiryEntry {
+  profileDebit: number;
+  balanceAfter: number;
+}
+export interface PointExpiryLedgerResult extends PointExpiryResult {
+  balanceBefore: number;
+  balanceAfter: number;
+  entries: PointExpiryLedgerEntry[];
+}
+export interface PointExpiryLedgerBatchResult {
+  decisionAt: Date;
+  operations: PointExpiryLedgerResult[];
+  nextSourceId: string | null;
+}
+
+const EXPIRY_RECONCILIATION =
+  'Source expiry reconciliation required: unsupported projection basis';
+
+/** Reads historical application results without consulting current projection or time. */
+async function expiryLedgerSnapshot(
+  tx: Prisma.TransactionClient,
+  saved: PointExpiryResult,
+  userId: string,
+): Promise<PointExpiryLedgerResult> {
+  const [application] = await tx.$queryRaw<
+    Array<{ balanceBefore: number; balanceAfter: number }>
+  >`SELECT balance_before AS "balanceBefore", balance_after AS "balanceAfter"
+    FROM point_expiry_applications WHERE user_id=${userId}::uuid AND operation_id=${saved.operationId}::uuid`;
+  if (!application) throw new Error(EXPIRY_RECONCILIATION);
+  const bindings = await tx.$queryRaw<
+    Array<{ id: string; profileDebit: number; balanceAfter: number }>
+  >`SELECT entry_id AS id, profile_debit AS "profileDebit", balance_after AS "balanceAfter"
+    FROM point_expiry_entry_applications WHERE user_id=${userId}::uuid AND operation_id=${saved.operationId}::uuid`;
+  const entries = saved.entries.map((entry) => {
+    const binding = bindings.find((row) => row.id === entry.id);
+    if (!binding) throw new Error(EXPIRY_RECONCILIATION);
+    return {
+      ...entry,
+      profileDebit: binding.profileDebit,
+      balanceAfter: binding.balanceAfter,
+    };
+  });
+  return { ...saved, ...application, entries };
+}
+
+/**
+ * The caller supplies a trusted source-backed context, never a legacy balance
+ * imported as sources. A pending credited expiry remains in this projection.
+ * Only bound refunds after their saved deadline create permanently unavailable
+ * credits that were never added to the profile. Previous applications remove
+ * exactly those credits from this cumulative quantity when retiring them.
+ */
+async function expiryProjectionBasis(
+  tx: Prisma.TransactionClient,
+  userId: string,
+  decisionAt: Date,
+  sourceIds: string[],
+): Promise<{ balance: number; uncredited: Record<string, string> }> {
+  const selected = sourceIds.length
+    ? Prisma.sql`s.source_id IN (${Prisma.join(sourceIds.map((id) => Prisma.sql`${id}::uuid`))})`
+    : Prisma.sql`false`;
+  const [basis] = await tx.$queryRaw<
+    Array<{
+      projected: bigint;
+      invalid: boolean;
+      future: boolean;
+      unsupported: boolean;
+      uncredited: Record<string, string>;
+    }>
+  >`WITH late AS (
+    SELECT f.source_id, sum(f.amount::bigint) AS amount
+    FROM point_restoration_splits f JOIN point_restorations h USING(user_id,restoration_id)
+    WHERE f.user_id=${userId}::uuid AND h.refund_ledger_id IS NOT NULL AND h.restored_at>=f.expires_at
+    GROUP BY f.source_id
+  ), retired AS (
+    SELECT e.source_id, sum(e.amount::bigint-a.profile_debit::bigint) AS amount
+    FROM point_expiry_entries e JOIN point_expiry_entry_applications a ON a.entry_id=e.id
+    WHERE e.user_id=${userId}::uuid AND e.bucket='EXTENDED' GROUP BY e.source_id
+  ), state AS (
+    SELECT s.source_id, s.remaining, s.extended_remaining, s.issued_at,
+      coalesce(l.amount,0)-coalesce(r.amount,0) AS uncredited
+    FROM point_sources s LEFT JOIN late l USING(source_id) LEFT JOIN retired r USING(source_id)
+    WHERE s.user_id=${userId}::uuid
+  ) SELECT coalesce(sum(s.remaining::bigint-s.uncredited),0)::bigint AS projected,
+    coalesce(bool_or(s.uncredited<0 OR s.uncredited>s.extended_remaining),false) AS invalid,
+    coalesce(bool_or(s.issued_at>${decisionAt}),false) AS future,
+    coalesce(jsonb_object_agg(s.source_id::text,s.uncredited::text) FILTER (WHERE ${selected}),'{}'::jsonb) AS uncredited,
+    (EXISTS(SELECT 1 FROM point_expiry_operations h LEFT JOIN point_expiry_applications a USING(user_id,operation_id)
+      WHERE h.user_id=${userId}::uuid AND h.amount>0 AND a.operation_id IS NULL)
+    OR EXISTS(SELECT 1 FROM point_redemptions d WHERE d.user_id=${userId}::uuid AND d.checkout_debit_id IS NULL
+      AND NOT EXISTS(SELECT 1 FROM points_transactions t WHERE t.id=d.debit_ref AND t.user_id=d.user_id
+         AND t.points=-d.amount AND t.type IN ('ADMIN_DEDUCTION','DEBT_SETTLEMENT','REWARD_REVERSAL')))
+    OR EXISTS(SELECT 1 FROM point_restorations h WHERE h.user_id=${userId}::uuid AND h.refund_ledger_id IS NULL
+      AND NOT EXISTS(SELECT FROM points_transactions t WHERE t.id=h.restoration_id AND t.user_id=h.user_id
+        AND t.type='REWARD_RESTORE' AND t.points=h.amount))) AS unsupported
+    FROM state s`;
+  const profile = await tx.loyaltyProfile.findUniqueOrThrow({
+    where: { userId },
+  });
+  if (
+    basis.invalid ||
+    basis.future ||
+    basis.unsupported ||
+    basis.projected < 0n ||
+    basis.projected > 2147483647n ||
+    BigInt(profile.balance) !== basis.projected
+  )
+    throw new Error(EXPIRY_RECONCILIATION);
+  return { balance: profile.balance, uncredited: basis.uncredited };
+}
+
+/** Applies full nominal ledger quantities and only their still-credited projection share. */
+async function applyExpiryLedger(
+  tx: Prisma.TransactionClient,
+  userId: string,
+  saved: PointExpiryResult,
+  balanceBefore: number,
+  uncredited: bigint,
+): Promise<PointExpiryLedgerResult> {
+  let balanceAfter = balanceBefore;
+  const entries = saved.entries.map((entry) => {
+    const debit =
+      BigInt(entry.amount) - (entry.bucket === 'EXTENDED' ? uncredited : 0n);
+    if (
+      debit < 0n ||
+      debit > BigInt(entry.amount) ||
+      debit > BigInt(balanceAfter)
+    )
+      throw new Error(EXPIRY_RECONCILIATION);
+    const profileDebit = Number(debit);
+    balanceAfter -= profileDebit;
+    return { ...entry, profileDebit, balanceAfter };
+  });
+  await tx.$executeRaw`INSERT INTO point_expiry_applications(user_id,operation_id,balance_before,balance_after)
+    VALUES (${userId}::uuid,${saved.operationId}::uuid,${balanceBefore},${balanceAfter})`;
+  for (const entry of entries) {
+    // The evidence UUID was reserved for this ledger. A collision is an error,
+    // never permission to choose a different identity or attach another row.
+    await tx.pointsTransaction.create({
+      data: {
+        id: entry.id,
+        sourceExpiryEntryId: entry.id,
+        userId,
+        type: PointsTransactionType.EXPIRE,
+        points: -entry.amount,
+        balanceAfter: entry.balanceAfter,
+        description: `Expired ${entry.amount} pts from source ${saved.sourceId} (${entry.bucket})`,
+      },
+    });
+    await tx.$executeRaw`INSERT INTO point_expiry_entry_applications(entry_id,user_id,operation_id,profile_debit,balance_after)
+      VALUES (${entry.id}::uuid,${userId}::uuid,${saved.operationId}::uuid,${entry.profileDebit},${entry.balanceAfter})`;
+  }
+  if (entries.length)
+    await tx.loyaltyProfile.update({
+      where: { userId },
+      data: { balance: balanceAfter },
+    });
+  return { ...saved, balanceBefore, balanceAfter, entries };
+}
+
+/**
+ * Dormant, caller-owned READ COMMITTED operation. Errors must roll back the
+ * caller transaction. Exact replay precedes fresh clock/projection validation;
+ * old standalone decisions cannot be assigned fabricated financial history.
+ */
+export async function expireSourcePointsWithLedger(
+  tx: Prisma.TransactionClient,
+  input: ExpireSourcePoints,
+): Promise<PointExpiryLedgerResult> {
+  const command = expirySchema.parse(input);
+  await lockProfile(tx, command.userId);
+  await requireReadCommitted(tx);
+  const saved = await expirySnapshot(tx, command.userId, command.operationId);
+  if (saved) {
+    if (saved.sourceId !== command.sourceId)
+      throw new Error('Point expiry identity conflict');
+    return expiryLedgerSnapshot(tx, saved, command.userId);
+  }
+  const [clock] = await tx.$queryRaw<
+    Array<{ decisionAt: Date }>
+  >`SELECT points_decision_time() AS "decisionAt"`;
+  const basis = await expiryProjectionBasis(
+    tx,
+    command.userId,
+    clock.decisionAt,
+    [command.sourceId],
+  );
+  const retired = await expireAt(tx, command, clock.decisionAt);
+  return applyExpiryLedger(
+    tx,
+    command.userId,
+    retired,
+    basis.balance,
+    BigInt(basis.uncredited[command.sourceId] ?? '0'),
+  );
+}
+
+/**
+ * At most 500 sources, one post-lock decision time and one basis aggregate per
+ * page. The circular source UUID cursor is progress, not a batch identity.
+ * Unselected due credited quantities remain pending in the profile; availability
+ * excludes them immediately and fresh checkout operations continue to fail closed.
+ */
+export async function expirePointsBatchWithLedger(
+  tx: Prisma.TransactionClient,
+  input: ExpirePointsBatch,
+): Promise<PointExpiryLedgerBatchResult> {
+  const command = expiryBatchSchema.parse(input);
+  const decisionAt = await availabilityDecisionTime(tx, command.userId);
+  return expireBatchAt(tx, command, decisionAt);
+}
+async function expireBatchAt(
+  tx: Prisma.TransactionClient,
+  command: z.output<typeof expiryBatchSchema>,
+  decisionAt: Date,
+) {
+  const rows = await tx.$queryRaw<Array<{ sourceId: string }>>(
+    expiryCandidates(
+      command.userId,
+      decisionAt,
+      command.afterSourceId
+        ? Prisma.sql`s.source_id > ${command.afterSourceId}::uuid`
+        : Prisma.sql`true`,
+      command.limit + 1,
+    ),
+  );
+  if (command.afterSourceId && rows.length < command.limit + 1)
+    rows.push(
+      ...(await tx.$queryRaw<Array<{ sourceId: string }>>(
+        expiryCandidates(
+          command.userId,
+          decisionAt,
+          Prisma.sql`s.source_id <= ${command.afterSourceId}::uuid`,
+          command.limit + 1 - rows.length,
+        ),
+      )),
+    );
+  const selected = rows.slice(0, command.limit);
+  const basis = await expiryProjectionBasis(
+    tx,
+    command.userId,
+    decisionAt,
+    selected.map((row) => row.sourceId),
+  );
+  const operations: PointExpiryLedgerResult[] = [];
+  let balance = basis.balance;
+  for (const row of selected) {
+    const retired = await expireAt(
+      tx,
+      {
+        userId: command.userId,
+        sourceId: row.sourceId,
+        operationId: randomUUID(),
+      },
+      decisionAt,
+    );
+    const applied = await applyExpiryLedger(
+      tx,
+      command.userId,
+      retired,
+      balance,
+      BigInt(basis.uncredited[row.sourceId] ?? '0'),
+    );
+    operations.push(applied);
+    balance = applied.balanceAfter;
+  }
+  return {
+    decisionAt,
+    operations,
+    nextSourceId:
+      rows.length > command.limit
+        ? operations[operations.length - 1].sourceId
+        : null,
+  };
+}
+
 export interface CheckoutPointsDebit {
   userId: string;
   orderId: string;
@@ -694,6 +971,7 @@ export interface CheckoutPointsDebit {
 export async function debitCheckoutPoints(
   tx: Prisma.TransactionClient,
   input: CheckoutPointsDebit,
+  sources?: SourceAccounting,
 ): Promise<PointCommandResult> {
   const command = parsePointCommand({ ...input, operation: 'DEDUCT' });
   if (!command)
@@ -706,15 +984,17 @@ export async function debitCheckoutPoints(
   await requireReadCommitted(tx);
   const replay = await replayPointCommand(tx, command);
   if (replay) return replay;
-  if (command.amount < LOYALTY_RULES.MINIMUM_DEDUCTION)
+  const minimum = sources?.minimum ?? LOYALTY_RULES.MINIMUM_DEDUCTION;
+  if (command.amount < minimum)
     return {
       success: false,
       balanceAfter: 0,
-      errorMessage: `Minimum deduction is ${LOYALTY_RULES.MINIMUM_DEDUCTION} points`,
+      errorMessage: `Minimum deduction is ${minimum} points`,
     };
 
   const [clock] = await tx.$queryRaw<Array<{ decisionAt: Date }>>`
     SELECT points_decision_time() AS "decisionAt"`;
+  if (sources) await settleAt(tx, command.userId, clock.decisionAt);
   const availability = await pointsAvailabilityAt(
     tx,
     command.userId,
@@ -764,6 +1044,7 @@ export async function debitCheckoutPoints(
       lastActivityAt: clock.decisionAt,
     },
   });
+  if (sources) await sources.updateExpiry(tx, command.userId, clock.decisionAt);
   return { success: true, balanceAfter, errorMessage: '' };
 }
 
@@ -771,6 +1052,7 @@ export async function debitCheckoutPoints(
 export async function refundCheckoutPoints(
   tx: Prisma.TransactionClient,
   input: CheckoutPointsDebit,
+  sources?: SourceAccounting,
 ): Promise<PointCommandResult> {
   const command = parsePointCommand({ ...input, operation: 'REFUND' });
   const reject = (errorMessage: string): PointCommandResult => ({
@@ -827,6 +1109,7 @@ export async function refundCheckoutPoints(
   const [clock] = await tx.$queryRaw<
     Array<{ decisionAt: Date }>
   >`SELECT points_decision_time() AS "decisionAt"`;
+  if (sources) await settleAt(tx, command.userId, clock.decisionAt);
   const before = await pointsAvailabilityAt(
     tx,
     command.userId,
@@ -849,8 +1132,17 @@ export async function refundCheckoutPoints(
   const projected = before.spendable + projection.delta;
   if (projected < 0n || projected > 2147483647n)
     throw new Error('Source balance exceeds int32');
-  const balanceAfter = Number(projected);
-  const racedReplay = await claimPointCommand(tx, command, balanceAfter);
+  const debtPayment = sources
+    ? await sources.debtPayment(tx, command.userId, Number(projection.delta))
+    : 0;
+  const balanceAfter = Number(projected) - debtPayment;
+  // The refund ledger precedes debt settlement. Replays return the final balance.
+  const racedReplay = await claimPointCommand(
+    tx,
+    command,
+    Number(projected),
+    debtPayment ? balanceAfter : undefined,
+  );
   if (racedReplay) return racedReplay;
   const refund = await tx.pointsTransaction.create({
     data: {
@@ -858,7 +1150,7 @@ export async function refundCheckoutPoints(
       orderId: command.orderId,
       type: PointsTransactionType.REFUND,
       points: command.amount,
-      balanceAfter,
+      balanceAfter: Number(projected),
       description: `Refund for failed order ${command.orderId}`,
     },
   });
@@ -883,11 +1175,335 @@ export async function refundCheckoutPoints(
     command.userId,
     clock.decisionAt,
   );
+  if (sources)
+    await sources.repay(
+      tx,
+      command.userId,
+      clock.decisionAt,
+      debtPayment,
+      balanceAfter,
+    );
   if (after.spendable !== projected)
     throw new Error('Restoration projection mismatch');
   await tx.loyaltyProfile.update({
     where: { userId: command.userId },
     data: { balance: balanceAfter },
   });
+  if (sources) await sources.updateExpiry(tx, command.userId, clock.decisionAt);
   return { success: true, balanceAfter, errorMessage: '' };
+}
+
+// Registered only in the isolated target economy. Legacy profiles have no source provenance.
+export class SourceAccounting {
+  // Expiry can write several linked ledger rows per source under the profile lock.
+  readonly transactionOptions = { timeout: 30_000 };
+
+  async balances(tx: Prisma.TransactionClient, userIds: string[]) {
+    if (!userIds.length) return new Map<string, number>();
+    const availability = sourceAvailabilitySql(
+      Prisma.sql`p.id`,
+      Prisma.sql`clock.at_time`,
+    );
+    const rows = await tx.$queryRaw<{ userId: string; balance: number }[]>`
+      WITH clock AS MATERIALIZED (SELECT points_decision_time() AS at_time)
+      SELECT p.id AS "userId", coalesce(sum(a.available),0)::int AS balance
+      FROM unnest(ARRAY[${Prisma.join(userIds)}]::uuid[]) p(id)
+      CROSS JOIN clock LEFT JOIN LATERAL (${availability}) a ON true
+      GROUP BY p.id`;
+    return new Map(rows.map((row) => [row.userId, row.balance]));
+  }
+
+  readonly minimum = 25;
+  async debtPayment(
+    tx: Prisma.TransactionClient,
+    userId: string,
+    credit: number,
+  ) {
+    const [row] = await tx.$queryRaw<{ amount: bigint }[]>`
+      SELECT least(coalesce(sum(amount-settled),0),${credit}::bigint)::bigint AS amount
+      FROM point_debts WHERE user_id=${userId}::uuid AND settled<amount`;
+    return Number(row.amount);
+  }
+
+  async repay(
+    tx: Prisma.TransactionClient,
+    userId: string,
+    at: Date,
+    amount: number,
+    balance: number,
+  ) {
+    if (!amount) return;
+
+    let left = amount;
+    while (left > 0) {
+      const debts = await tx.pointDebt.findMany({
+        where: { userId, settled: { lt: tx.pointDebt.fields.amount } },
+        orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
+        take: 100,
+      });
+      if (!debts.length) throw new Error('Debt settlement mismatch');
+      for (const debt of debts) {
+        const paid = Math.min(left, debt.amount - debt.settled);
+        // Each settlement can be reversed independently if its entitlement returns.
+        const payment = await tx.pointsTransaction.create({
+          data: {
+            userId,
+            type: 'DEBT_SETTLEMENT',
+            points: -paid,
+            balanceAfter: balance + left - paid,
+            createdAt: at,
+          },
+        });
+        await redeemPointsAt(
+          tx,
+          {
+            userId,
+            amount: paid,
+            redemptionId: payment.id,
+            debitRef: payment.id,
+          },
+          at,
+        );
+        await tx.pointDebt.update({
+          where: { id: debt.id },
+          data: { settled: { increment: paid } },
+        });
+        await tx.pointDebtSettlement.create({
+          data: { debtId: debt.id, transactionId: payment.id, amount: paid },
+        });
+        left -= paid;
+        if (!left) break;
+      }
+    }
+    await tx.loyaltyProfile.update({ where: { userId }, data: { balance } });
+  }
+
+  async revoke(
+    tx: Prisma.TransactionClient,
+    userId: string,
+    key: string,
+    at: Date,
+  ) {
+    const [grant] = await tx.$queryRaw<
+      {
+        amount: number;
+        sourceId: string | null;
+        remaining: number;
+        expired: bigint;
+      }[]
+    >`
+ SELECT e.amount,e.source_id AS "sourceId",coalesce(s.remaining,0) AS remaining,coalesce(s.expired,0)+coalesce(s.extended_expired,0) AS expired
+ FROM reward_entitlements e LEFT JOIN point_sources s ON s.user_id=e.user_id AND s.source_id=e.source_id
+ WHERE e.user_id=${userId}::uuid AND e.entitlement=${key} AND e.revoked_at IS NULL`;
+    if (!grant) return;
+    const id = randomUUID();
+    const missing = grant.amount - grant.remaining - Number(grant.expired);
+    if (missing < 0 || (!grant.sourceId && grant.amount))
+      throw new Error('Invalid reward source');
+    const profile = await tx.loyaltyProfile.update({
+      where: { userId },
+      data: {
+        balance: { decrement: grant.remaining },
+        lifetimePoints: { decrement: grant.amount },
+      },
+    });
+    let debitId: string | null = null;
+    if (grant.remaining && grant.sourceId) {
+      const debit = await tx.pointsTransaction.create({
+        data: {
+          userId,
+          points: -grant.remaining,
+          balanceAfter: profile.balance,
+          type: 'REWARD_REVERSAL',
+          description: key,
+          createdAt: at,
+        },
+      });
+      debitId = debit.id;
+      await redeemPointsAt(
+        tx,
+        {
+          userId,
+          amount: grant.remaining,
+          redemptionId: debit.id,
+          debitRef: debit.id,
+        },
+        at,
+        undefined,
+        grant.sourceId,
+      );
+    }
+    const debt = missing
+      ? await tx.pointDebt.create({
+          data: { userId, originRef: id, amount: missing, createdAt: at },
+        })
+      : null;
+    await tx.$executeRaw`INSERT INTO reward_reversals(id,user_id,entitlement,debit_id,debt_id,revoked_at)
+ VALUES (${id}::uuid,${userId}::uuid,${key},${debitId}::uuid,${debt?.id ?? null}::uuid,${at})`;
+    await tx.$executeRaw`UPDATE reward_entitlements SET revoked_at=${at} WHERE user_id=${userId}::uuid AND entitlement=${key}`;
+    const payment = await this.debtPayment(tx, userId, profile.balance);
+    await this.repay(tx, userId, at, payment, profile.balance - payment);
+    await this.updateExpiry(tx, userId, at);
+  }
+
+  async reinstate(
+    tx: Prisma.TransactionClient,
+    userId: string,
+    key: string,
+    at: Date,
+  ) {
+    const [row] = await tx.$queryRaw<
+      {
+        id: string;
+        debitId: string | null;
+        debtId: string | null;
+        amount: number;
+      }[]
+    >`
+ SELECT r.id,r.debit_id AS "debitId",r.debt_id AS "debtId",e.amount
+ FROM reward_reversals r JOIN reward_entitlements e USING(user_id,entitlement)
+ WHERE r.user_id=${userId}::uuid AND r.entitlement=${key} AND r.restored_at IS NULL`;
+    if (!row) return;
+    const redemptions = row.debitId ? [row.debitId] : [];
+    let cancelled = 0;
+    if (row.debtId) {
+      const debt = await tx.pointDebt.findUniqueOrThrow({
+        where: { id: row.debtId },
+        include: { settlements: true },
+      });
+      cancelled = debt.amount - debt.settled;
+      await tx.pointDebt.update({
+        where: { id: debt.id },
+        data: { settled: debt.amount },
+      });
+      for (const settlement of debt.settlements)
+        redemptions.push(settlement.transactionId);
+    }
+    await tx.loyaltyProfile.update({
+      where: { userId },
+      data: { lifetimePoints: { increment: row.amount } },
+    });
+    for (const redemptionId of redemptions) {
+      const restorationId = randomUUID();
+      const restored = await restorePointsAt(
+        tx,
+        { userId, restorationId, redemptionId },
+        at,
+      );
+      const profile = await tx.loyaltyProfile.update({
+        where: { userId },
+        data: { balance: { increment: restored.amount } },
+      });
+      await tx.pointsTransaction.create({
+        data: {
+          id: restorationId,
+          userId,
+          type: 'REWARD_RESTORE',
+          points: restored.amount,
+          balanceAfter: profile.balance,
+          description: key,
+          createdAt: at,
+        },
+      });
+    }
+    await tx.$executeRaw`UPDATE reward_reversals SET restored_at=${at},debt_cancelled=${cancelled} WHERE id=${row.id}::uuid`;
+    await tx.$executeRaw`UPDATE reward_entitlements SET revoked_at=NULL WHERE user_id=${userId}::uuid AND entitlement=${key}`;
+    await settleAt(tx, userId, at);
+    const profile = await tx.loyaltyProfile.findUniqueOrThrow({
+      where: { userId },
+    });
+    const payment = await this.debtPayment(tx, userId, profile.balance);
+    await this.repay(tx, userId, at, payment, profile.balance - payment);
+    await this.updateExpiry(tx, userId, at);
+  }
+  async record(
+    tx: Prisma.TransactionClient,
+    ledger: {
+      id: string;
+      userId: string;
+      points: number;
+      balanceAfter: number;
+    },
+    at: Date,
+  ) {
+    const { userId, id, points, balanceAfter } = ledger;
+    let balance = balanceAfter;
+    if (points > 0) {
+      const [expiry] = await tx.$queryRaw<{ deadline: Date }[]>`
+        SELECT ((${at}::timestamptz AT TIME ZONE 'Europe/Kyiv') + interval '12 months')
+        AT TIME ZONE 'Europe/Kyiv' AS deadline`;
+      await issuePointsSource(tx, {
+        userId,
+        sourceId: id,
+        sourceRef: id,
+        amount: points,
+        issuedAt: at,
+        originalExpiresAt: expiry.deadline,
+      });
+      const paid = await this.debtPayment(tx, userId, points);
+      balance -= paid;
+      await this.repay(tx, userId, at, paid, balance);
+    } else if (points < 0) {
+      await redeemPointsAt(
+        tx,
+        { userId, amount: -points, redemptionId: id, debitRef: id },
+        at,
+      );
+    }
+    await this.updateExpiry(tx, userId, at);
+    return balance;
+  }
+
+  async available(tx: Prisma.TransactionClient, userId: string) {
+    const decisionAt = await availabilityDecisionTime(tx, userId);
+    await expiryProjectionBasis(tx, userId, decisionAt, []);
+    const projection = await pointsAvailabilityAt(tx, userId, decisionAt);
+    return {
+      balance: Number(projection.spendable),
+      expiry: projection.nextExpiry,
+    };
+  }
+
+  async settle(tx: Prisma.TransactionClient, userId: string) {
+    const decisionAt = await availabilityDecisionTime(tx, userId);
+    await settleAt(tx, userId, decisionAt);
+    return decisionAt;
+  }
+
+  async updateExpiry(
+    tx: Prisma.TransactionClient,
+    userId: string,
+    decisionAt: Date,
+  ) {
+    const projection = await pointsAvailabilityAt(tx, userId, decisionAt);
+    const profile = await tx.loyaltyProfile.findUniqueOrThrow({
+      where: { userId },
+    });
+    if (BigInt(profile.balance) !== projection.spendable)
+      throw new Error('Source balance projection mismatch');
+    await tx.loyaltyProfile.update({
+      where: { userId },
+      data: { balanceExpiresAt: projection.nextExpiry },
+    });
+  }
+
+  async expire(tx: Prisma.TransactionClient, userId: string) {
+    const result = await expirePointsBatchWithLedger(tx, { userId });
+    if (!result.nextSourceId)
+      await this.updateExpiry(tx, userId, result.decisionAt);
+    return result.operations.length > 0;
+  }
+}
+
+async function settleAt(
+  tx: Prisma.TransactionClient,
+  userId: string,
+  decisionAt: Date,
+) {
+  const input = expiryBatchSchema.parse({ userId });
+  let more: boolean;
+  do {
+    const batch = await expireBatchAt(tx, input, decisionAt);
+    more = batch.nextSourceId !== null;
+  } while (more);
 }

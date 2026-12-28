@@ -86,6 +86,64 @@ describe('T017 TicketPurchased v2 & T018 RefundConfirmedV1 facts on PostgreSQL',
     await module.close();
   });
 
+  it('binds v2 purchase to the started snapshot and refuses changed cash or missing evidence', async () => {
+    const orderId = randomUUID(),
+      sessionId = randomUUID(),
+      snapshotId = randomUUID();
+    const payload = {
+      eventId: orderId,
+      orderId,
+      userId,
+      sessionId,
+      schemaVersion: 2,
+      ticketCount: 1,
+      vipTicketCount: 0,
+      eventType: EventType.STANDARD,
+      totalAmount: 200,
+      ticketAmount: 200,
+      foodAmount: 0,
+      paidAmount: 200,
+      pointsUsed: 0,
+      purchasedAt: new Date().toISOString(),
+      rewardSnapshotId: snapshotId,
+    };
+    await expect(loyalty.processTicketPurchase(payload)).rejects.toThrow();
+    const fixedAt = new Date(Date.now() - 10000);
+    await prisma.rewardSnapshot.create({
+      data: {
+        snapshotId,
+        userId,
+        orderId,
+        sessionId,
+        attemptId: randomUUID(),
+        fixedAt,
+        startDeadline: new Date(fixedAt.getTime() + 900000),
+        startedAt: fixedAt,
+        cashMinor: 20000n,
+        currency: 'UAH',
+        pointsUsed: 0,
+        gold: false,
+        eventType: 'STANDARD',
+        tier: 'BRONZE',
+        policyVersion: 'D5-v1',
+        rateBps: 300,
+        promoBps: 10000,
+        reward: 6,
+        birthdayEligible: false,
+        birthdayExtra: 0,
+        customerRevision: 1,
+      },
+    });
+    await expect(
+      loyalty.processTicketPurchase({ ...payload, paidAmount: 201 }),
+    ).rejects.toThrow();
+    await loyalty.processTicketPurchase(payload);
+    await loyalty.processTicketPurchase(payload);
+    expect(
+      await prisma.purchaseCompositionFact.findUnique({ where: { orderId } }),
+    ).toMatchObject({ snapshotId });
+  });
+
   it('T017 MixedVipPurchase: stores 0/2, 1/2, 2/2 VIP and 4 mixed tickets without target VIP/BULK awards, and rejects replay conflict', async () => {
     const cases = [
       { ticketCount: 2, vipTicketCount: 0 },
@@ -116,8 +174,14 @@ describe('T017 TicketPurchased v2 & T018 RefundConfirmedV1 facts on PostgreSQL',
       };
 
       await loyalty.processTicketPurchase(payload);
-      // Identical replay is neutral and does not duplicate composition fact.
-      await loyalty.processTicketPurchase(payload);
+      await expect(
+        loyalty.processTicketPurchase({ ...payload, sessionId: undefined }),
+      ).rejects.toThrow('INVALID_PURCHASE_PAYLOAD');
+      await loyalty.processTicketPurchase({
+        ...payload,
+        purchasedAt: nowIso.replace('Z', '+00:00'),
+        seatClass: 'VIP',
+      });
 
       const stored = await prisma.purchaseCompositionFact.findUnique({
         where: { orderId },

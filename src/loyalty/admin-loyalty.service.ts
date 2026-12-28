@@ -1,4 +1,5 @@
-import { Injectable, Logger } from '@nestjs/common';
+import { Injectable, Logger, Optional } from '@nestjs/common';
+import { SourceAccounting } from './points-allocation';
 import { PrismaService } from '../prisma/prisma.service';
 import {
   lockLoyaltyProfile,
@@ -39,6 +40,7 @@ export class AdminLoyaltyService {
   constructor(
     private readonly prisma: PrismaService,
     private readonly calculator: LoyaltyCalculatorService,
+    @Optional() private readonly sources?: SourceAccounting,
   ) {}
 
   async getUserBalanceGrpc(userId: string) {
@@ -55,7 +57,11 @@ export class AdminLoyaltyService {
     });
 
     return {
-      balance: availableBalance(profile),
+      balance: this.sources
+        ? ((await this.sources.balances(this.prisma, [userId])).get(
+            userId.toLowerCase(),
+          ) ?? 0)
+        : availableBalance(profile),
       lifetimePoints: profile.lifetimePoints,
       tier: profile.tier,
     };
@@ -101,113 +107,127 @@ export class AdminLoyaltyService {
     }
 
     try {
-      const result = await withTransactionRetry(this.prisma, async (tx) => {
-        if (operationId) {
-          // A key must also serialize attempts targeting different profiles.
-          await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${operationId}, 0))`;
-          const prior = await tx.adminAdjustment.findUnique({
-            where: { operationId },
-          });
-          if (prior) {
-            if (
-              prior.userId !== userId.toLowerCase() ||
-              prior.adminId !== adminId ||
-              prior.points !== points ||
-              prior.reason !== reason
-            ) {
-              throw new RpcException({
-                code: GrpcStatus.ALREADY_EXISTS,
-                message: 'Operation parameters conflict.',
-              });
+      const result = await withTransactionRetry(
+        this.prisma,
+        async (tx) => {
+          if (operationId) {
+            // A key must also serialize attempts targeting different profiles.
+            await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${operationId}, 0))`;
+            const prior = await tx.adminAdjustment.findUnique({
+              where: { operationId },
+            });
+            if (prior) {
+              if (
+                prior.userId !== userId.toLowerCase() ||
+                prior.adminId !== adminId ||
+                prior.points !== points ||
+                prior.reason !== reason
+              ) {
+                throw new RpcException({
+                  code: GrpcStatus.ALREADY_EXISTS,
+                  message: 'Operation parameters conflict.',
+                });
+              }
+              return prior;
             }
-            return prior;
           }
-        }
-        await lockLoyaltyProfile(tx, userId, true);
-        const profile = await currentStatsProfile(tx, userId);
+          await lockLoyaltyProfile(tx, userId, true);
+          const at = await this.sources?.settle(tx, userId);
+          const profile = at
+            ? await tx.loyaltyProfile.findUniqueOrThrow({ where: { userId } })
+            : await currentStatsProfile(tx, userId);
+          const expired = at ? false : await expireLockedBalance(tx, profile);
+          if ((expired ? 0 : profile.balance) + points < 0) {
+            throw new RpcException({
+              code: GrpcStatus.INVALID_ARGUMENT,
+              message: 'Insufficient points for deduction.',
+            });
+          }
 
-        const expired = await expireLockedBalance(tx, profile);
-        if ((expired ? 0 : profile.balance) + points < 0) {
-          throw new RpcException({
-            code: GrpcStatus.INVALID_ARGUMENT,
-            message: 'Insufficient points for deduction.',
-          });
-        }
+          const lifetimeIncrement = points > 0 ? points : 0;
+          const yearIncrement = !at && points > 0 ? points : 0;
 
-        const lifetimeIncrement = points > 0 ? points : 0;
-        const yearIncrement = points > 0 ? points : 0;
+          const newTier = at
+            ? profile.tier
+            : this.calculator.resolveNewTier(
+                profile.tier,
+                profile.yearVisits,
+                profile.yearPoints + yearIncrement,
+              );
 
-        const newTier = this.calculator.resolveNewTier(
-          profile.tier,
-          profile.yearVisits,
-          profile.yearPoints + yearIncrement,
-        );
-
-        const updatedProfile = await tx.loyaltyProfile.update({
-          where: { userId },
-          data: {
-            balance: { increment: points },
-            lifetimePoints: { increment: lifetimeIncrement },
-            yearPoints: { increment: yearIncrement },
-            tier: newTier,
-            lastActivityAt: new Date(),
-            ...(points > 0 && {
-              balanceExpiresAt: this.calculator.addYears(new Date(), 1),
-            }),
-          },
-        });
-
-        const transactionType =
-          points > 0
-            ? AdminTransactionType.ADDITION
-            : AdminTransactionType.DEDUCTION;
-
-        await tx.pointsTransaction.create({
-          data: {
-            userId,
-            type: transactionType,
-            points,
-            balanceAfter: updatedProfile.balance,
-            description: `[Admin: ${adminId}] Reason: ${reason}`,
-          },
-        });
-
-        if (newTier !== profile.tier) {
-          const upgradePayload = {
-            userId,
-            oldTier: profile.tier,
-            newTier,
-          };
-
-          await tx.outboxEvent.create({
+          const updatedProfile = await tx.loyaltyProfile.update({
+            where: { userId },
             data: {
-              type: OutboxEventType.TIER_UPGRADED,
-              payload: upgradePayload,
-              aggregateType: AggregateType.LOYALTY_PROFILE,
-              aggregateId: userId,
+              balance: { increment: points },
+              lifetimePoints: { increment: lifetimeIncrement },
+              yearPoints: { increment: yearIncrement },
+              tier: newTier,
+              lastActivityAt: new Date(),
+              ...(points > 0 && {
+                balanceExpiresAt: this.calculator.addYears(new Date(), 1),
+              }),
             },
           });
 
-          this.logger.log(
-            `[${userId}] Tier upgraded by admin: ${profile.tier} → ${newTier}. Event saved to Outbox.`,
-          );
-        }
+          const transactionType =
+            points > 0
+              ? AdminTransactionType.ADDITION
+              : AdminTransactionType.DEDUCTION;
 
-        if (operationId) {
-          await tx.adminAdjustment.create({
+          const movement = await tx.pointsTransaction.create({
             data: {
-              operationId,
               userId,
-              adminId,
+              type: transactionType,
               points,
-              reason,
-              balance: updatedProfile.balance,
-              tier: updatedProfile.tier,
+              balanceAfter: updatedProfile.balance,
+              description: `[Admin: ${adminId}] Reason: ${reason}`,
             },
           });
-        }
-        return updatedProfile;
-      });
+
+          if (this.sources && at)
+            updatedProfile.balance = await this.sources.record(
+              tx,
+              movement,
+              at,
+            );
+          if (newTier !== profile.tier) {
+            const upgradePayload = {
+              userId,
+              oldTier: profile.tier,
+              newTier,
+            };
+
+            await tx.outboxEvent.create({
+              data: {
+                type: OutboxEventType.TIER_UPGRADED,
+                payload: upgradePayload,
+                aggregateType: AggregateType.LOYALTY_PROFILE,
+                aggregateId: userId,
+              },
+            });
+
+            this.logger.log(
+              `[${userId}] Tier upgraded by admin: ${profile.tier} → ${newTier}. Event saved to Outbox.`,
+            );
+          }
+
+          if (operationId) {
+            await tx.adminAdjustment.create({
+              data: {
+                operationId,
+                userId,
+                adminId,
+                points,
+                reason,
+                balance: updatedProfile.balance,
+                tier: updatedProfile.tier,
+              },
+            });
+          }
+          return updatedProfile;
+        },
+        this.sources?.transactionOptions,
+      );
 
       return {
         userId: result.userId,
@@ -256,11 +276,15 @@ export class AdminLoyaltyService {
       this.prisma.loyaltyProfile.count({ where: whereClause }),
     ]);
 
+    const balances = await this.sources?.balances(
+      this.prisma,
+      profiles.map((p) => p.userId),
+    );
     return {
       profiles: profiles.map((p) => ({
         userId: p.userId,
         tier: p.tier,
-        balance: availableBalance(p),
+        balance: balances?.get(p.userId) ?? availableBalance(p),
         lifetimePoints: p.lifetimePoints,
       })),
       totalCount,
@@ -275,7 +299,8 @@ export class AdminLoyaltyService {
         const profile = await tx.loyaltyProfile.findUniqueOrThrow({
           where: { userId },
         });
-        await expireLockedBalance(tx, profile);
+        if (this.sources) await this.sources.settle(tx, userId);
+        else await expireLockedBalance(tx, profile);
         if (profile.tier === 'GOLD') {
           throw new RpcException({
             code: GrpcStatus.ALREADY_EXISTS,
@@ -284,7 +309,12 @@ export class AdminLoyaltyService {
         }
         const updated = await tx.loyaltyProfile.update({
           where: { userId },
-          data: { tier: 'GOLD' },
+          data: {
+            tier: 'GOLD',
+            ...(this.sources
+              ? { tierExpiresAt: this.calculator.addYears(new Date(), 1) }
+              : {}),
+          },
         });
 
         await tx.pointsTransaction.create({
@@ -308,6 +338,7 @@ export class AdminLoyaltyService {
 
         return updated;
       },
+      this.sources?.transactionOptions,
     );
 
     this.logger.log(`[${userId}] VIP Status granted by admin ${adminId}`);
@@ -338,82 +369,117 @@ export class AdminLoyaltyService {
     const normalizedOrderId = orderId.toLowerCase();
 
     try {
-      const record = await withTransactionRetry(this.prisma, async (tx) => {
-        // Global advisory lock on compensationId and orderId prevents concurrent double-payout.
-        await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${compensationId}, 0))`;
-        await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${normalizedOrderId}, 1))`;
+      const record = await withTransactionRetry(
+        this.prisma,
+        async (tx) => {
+          // Global advisory lock on compensationId and orderId prevents concurrent double-payout.
+          await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${compensationId}, 0))`;
+          await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${normalizedOrderId}, 1))`;
 
-        const existingById = await tx.goldCompensation.findUnique({
-          where: { compensationId },
-        });
-        if (existingById) {
-          if (
-            existingById.userId.toLowerCase() !== normalizedUserId ||
-            existingById.orderId.toLowerCase() !== normalizedOrderId ||
-            existingById.adminId !== adminId ||
-            existingById.points !== points ||
-            existingById.reason !== reason
-          ) {
+          const existingById = await tx.goldCompensation.findUnique({
+            where: { compensationId },
+          });
+          if (existingById) {
+            if (
+              existingById.userId.toLowerCase() !== normalizedUserId ||
+              existingById.orderId.toLowerCase() !== normalizedOrderId ||
+              existingById.adminId !== adminId ||
+              existingById.points !== points ||
+              existingById.reason !== reason
+            ) {
+              throw new RpcException({
+                code: GrpcStatus.ALREADY_EXISTS,
+                message: 'GOLD compensation parameters conflict.',
+              });
+            }
+            return existingById;
+          }
+
+          const existingByOrder = await tx.goldCompensation.findUnique({
+            where: { orderId: normalizedOrderId },
+          });
+          if (existingByOrder) {
             throw new RpcException({
               code: GrpcStatus.ALREADY_EXISTS,
-              message: 'GOLD compensation parameters conflict.',
+              message: 'Order already has a recorded GOLD compensation.',
             });
           }
-          return existingById;
-        }
 
-        const existingByOrder = await tx.goldCompensation.findUnique({
-          where: { orderId: normalizedOrderId },
-        });
-        if (existingByOrder) {
-          throw new RpcException({
-            code: GrpcStatus.ALREADY_EXISTS,
-            message: 'Order already has a recorded GOLD compensation.',
+          await lockLoyaltyProfile(tx, normalizedUserId, true);
+          const reservation = await tx.goldUpgradeReservation.findUnique({
+            where: {
+              userId_orderId: {
+                userId: normalizedUserId,
+                orderId: normalizedOrderId,
+              },
+            },
           });
-        }
+          if (
+            !reservation?.releasedAt ||
+            reservation.releasedAt.toISOString().slice(0, 7) <=
+              reservation.month ||
+            (await tx.goldUpgradeReservation.findFirst({
+              where: {
+                userId: normalizedUserId,
+                month: reservation.month,
+                id: { not: reservation.id },
+                releasedAt: null,
+              },
+            }))
+          ) {
+            throw new RpcException({
+              code: GrpcStatus.FAILED_PRECONDITION,
+              message: 'No verified loss of a closed GOLD month.',
+            });
+          }
+          const at = await this.sources?.settle(tx, normalizedUserId);
+          const profile = at
+            ? await tx.loyaltyProfile.findUniqueOrThrow({
+                where: { userId: normalizedUserId },
+              })
+            : await currentStatsProfile(tx, normalizedUserId);
+          if (!at) await expireLockedBalance(tx, profile);
 
-        await lockLoyaltyProfile(tx, normalizedUserId, true);
-        const profile = await currentStatsProfile(tx, normalizedUserId);
-        await expireLockedBalance(tx, profile);
+          const now = new Date();
+          const updatedProfile = await tx.loyaltyProfile.update({
+            where: { userId: normalizedUserId },
+            data: {
+              balance: { increment: points },
+              lastActivityAt: now,
+              balanceExpiresAt: this.calculator.addYears(now, 1),
+            },
+          });
 
-        const now = new Date();
-        const updatedProfile = await tx.loyaltyProfile.update({
-          where: { userId: normalizedUserId },
-          data: {
-            balance: { increment: points },
-            lifetimePoints: { increment: points },
-            yearPoints: { increment: points },
-            lastActivityAt: now,
-            balanceExpiresAt: this.calculator.addYears(now, 1),
-          },
-        });
+          const txRow = await tx.pointsTransaction.create({
+            data: {
+              userId: normalizedUserId,
+              type: 'GOLD_COMPENSATION',
+              points,
+              balanceAfter: updatedProfile.balance,
+              orderId: normalizedOrderId,
+              description: `[Admin: ${adminId}] GOLD compensation (${compensationId}): ${reason}`,
+            },
+          });
 
-        const txRow = await tx.pointsTransaction.create({
-          data: {
-            userId: normalizedUserId,
-            type: 'GOLD_COMPENSATION',
-            points,
-            balanceAfter: updatedProfile.balance,
-            orderId: normalizedOrderId,
-            description: `[Admin: ${adminId}] GOLD compensation (${compensationId}): ${reason}`,
-          },
-        });
-
-        // Deliberately does NOT modify gold_upgrade_reservations or checkout_debits (D8).
-        return tx.goldCompensation.create({
-          data: {
-            compensationId,
-            userId: normalizedUserId,
-            orderId: normalizedOrderId,
-            adminId,
-            points,
-            reason,
-            balanceAfter: updatedProfile.balance,
-            tier: updatedProfile.tier,
-            pointsTransactionId: txRow.id,
-          },
-        });
-      });
+          if (this.sources && at)
+            updatedProfile.balance = await this.sources.record(tx, txRow, at);
+          // Deliberately does NOT modify gold_upgrade_reservations or checkout_debits (D8).
+          return tx.goldCompensation.create({
+            data: {
+              compensationId,
+              userId: normalizedUserId,
+              orderId: normalizedOrderId,
+              adminId,
+              points,
+              reason,
+              balanceAfter: updatedProfile.balance,
+              tier: updatedProfile.tier,
+              pointsTransactionId: txRow.id,
+            },
+          });
+        },
+        this.sources?.transactionOptions,
+      );
 
       return {
         compensationId: record.compensationId,

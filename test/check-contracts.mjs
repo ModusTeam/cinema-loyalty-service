@@ -19,7 +19,7 @@ const source = (path) => readFileSync(path, 'utf8').replaceAll('\r\n', '\n');
 const canonical = source(proto);
 assert.equal(
   createHash('sha256').update(canonical).digest('hex'),
-  'b023af3d99c275deabba2e21417790e34e8f039c973b2f819695317023a6df80',
+  '0c46f8696196683c51af828507bea23f42acc740845e4749c44209fd867037ce',
   'Coordinate proto updates with CinemaPlatform',
 );
 if (!process.argv.includes('--standalone')) {
@@ -32,7 +32,8 @@ if (!process.argv.includes('--standalone')) {
 }
 
 // Shared wire examples with GrpcGoldCheckoutTests, including the error branch.
-const method = loadSync(proto)['loyalty.v1.LoyaltyService'].UseGoldUpgrade;
+const service = loadSync(proto)['loyalty.v1.LoyaltyService'];
+const method = service.UseGoldUpgrade;
 const request = Buffer.from('0a017512016f', 'hex');
 const response = Buffer.from('12054552524f52', 'hex');
 assert.deepEqual(method.requestDeserialize(request), {
@@ -45,6 +46,57 @@ assert.deepEqual(
 );
 assert.equal(method.responseDeserialize(response).errorMessage, 'ERROR');
 assert.deepEqual(method.responseSerialize({ errorMessage: 'ERROR' }), response);
+
+function checkWire(
+  rpc,
+  requestHex,
+  requestFields,
+  responseHex,
+  responseFields,
+) {
+  const input = Buffer.from(requestHex, 'hex');
+  const output = Buffer.from(responseHex, 'hex');
+  assert.deepEqual(rpc.requestDeserialize(input), requestFields);
+  assert.deepEqual(rpc.requestSerialize(requestFields), input);
+  assert.deepEqual(rpc.responseDeserialize(output), responseFields);
+  assert.deepEqual(rpc.responseSerialize(responseFields), output);
+}
+
+checkWire(
+  service.ResolveCheckoutDebit,
+  '0A017512016F18960122016B2801',
+  {
+    userId: 'u',
+    orderId: 'o',
+    amount: 150,
+    idempotencyKey: 'k',
+    closeIfAbsent: true,
+  },
+  '0804107D1A03455252',
+  { status: 4, balanceAfter: 125, errorMessage: 'ERR' },
+);
+checkWire(
+  service.CompensateGoldLoss,
+  '0A01631201751A016F220161281932046C6F7373',
+  {
+    compensationId: 'c',
+    userId: 'u',
+    orderId: 'o',
+    adminId: 'a',
+    points: 25,
+    reason: 'loss',
+  },
+  '0A01631201751A016F20192896013204474F4C443801',
+  {
+    compensationId: 'c',
+    userId: 'u',
+    orderId: 'o',
+    points: 25,
+    balance: 150,
+    tier: 'GOLD',
+    success: true,
+  },
+);
 
 const examples = JSON.parse(readFileSync('test/idempotency.json', 'utf8'));
 for (const { route, key, original, fields, status } of examples) {

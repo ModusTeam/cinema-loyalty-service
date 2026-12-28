@@ -29,7 +29,7 @@ export const discountRequestSchema = userRequestSchema.extend({
 export const achievementIdSchema = z.looseObject({ id: z.guid() });
 export const adminUsersRequestSchema = z.looseObject({
   tierFilter: z.enum(['', 'BRONZE', 'SILVER', 'GOLD']).optional(),
-  userIds: z.array(z.guid()).optional(),
+  userIds: z.array(z.guid()).max(500).optional(),
 });
 
 export type AdminUsersRequest = z.infer<typeof adminUsersRequestSchema>;

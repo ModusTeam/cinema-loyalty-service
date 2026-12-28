@@ -5,5 +5,6 @@ export const GrpcStatus = {
   ALREADY_EXISTS: 6,
   FAILED_PRECONDITION: 9,
   INTERNAL: 13,
+  UNAVAILABLE: 14,
   UNAUTHENTICATED: 16,
 } as const satisfies Record<string, number>;

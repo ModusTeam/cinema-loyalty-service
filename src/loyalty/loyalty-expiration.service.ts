@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
-import { Inject, Injectable, Logger } from '@nestjs/common';
+import { Injectable, Logger, Optional } from '@nestjs/common';
+import { SourceAccounting, refundCheckoutPoints } from './points-allocation';
 import { PrismaService } from 'src/prisma/prisma.service';
 import {
   lockLoyaltyProfile,
@@ -7,12 +8,10 @@ import {
 } from 'src/prisma/profile-transaction';
 import {
   BATCH_SIZE,
-  INJECTION_TOKENS,
   NOTIFY_DAYS_BEFORE,
   TIME_CONSTANTS,
 } from './constants/loyalty.constants';
 import { AggregateType, OutboxEventType } from './enums/loyalty.enums';
-import { ClientProxy } from '@nestjs/microservices';
 import { RefundPointsResponse } from './interfaces/loyalty-response.interface';
 import { PointsTransactionType } from './events/points-transaction-type.enum';
 import { getUtcMonthKey } from './utils/utc-local-date.util';
@@ -31,8 +30,7 @@ export class LoyaltyExpirationService {
 
   constructor(
     private readonly prisma: PrismaService,
-    @Inject(INJECTION_TOKENS.RABBITMQ_LOYALTY_CLIENT)
-    private readonly rabbitClient: ClientProxy,
+    @Optional() private readonly sources?: SourceAccounting,
   ) {}
 
   static deterministicNotificationId(
@@ -176,8 +174,9 @@ export class LoyaltyExpirationService {
       const batch = await this.prisma.loyaltyProfile.findMany({
         where: {
           ...(lastSeenId ? { id: { lt: lastSeenId } } : {}),
-          balance: { gt: 0 },
-          balanceExpiresAt: { lte: now },
+          ...(this.sources
+            ? {}
+            : { balance: { gt: 0 }, balanceExpiresAt: { lte: now } }),
         },
         select: { id: true, userId: true },
         take: BATCH_SIZE,
@@ -189,13 +188,18 @@ export class LoyaltyExpirationService {
       lastSeenId = batch[batch.length - 1]?.id;
 
       for (const candidate of batch) {
-        const expired = await withTransactionRetry(this.prisma, async (tx) => {
-          if (!(await lockLoyaltyProfile(tx, candidate.userId))) return false;
-          const profile = await tx.loyaltyProfile.findUnique({
-            where: { userId: candidate.userId },
-          });
-          return profile ? expireLockedBalance(tx, profile, now) : false;
-        });
+        const expired = await withTransactionRetry(
+          this.prisma,
+          async (tx) => {
+            if (!(await lockLoyaltyProfile(tx, candidate.userId))) return false;
+            const profile = await tx.loyaltyProfile.findUnique({
+              where: { userId: candidate.userId },
+            });
+            if (this.sources) return this.sources.expire(tx, candidate.userId);
+            return profile ? expireLockedBalance(tx, profile, now) : false;
+          },
+          this.sources?.transactionOptions,
+        );
         if (expired) total += 1;
       }
 
@@ -215,6 +219,7 @@ export class LoyaltyExpirationService {
     onProgress?: (processedTotal: number) => Promise<void>,
     year = new Date().getUTCFullYear(),
   ): Promise<void> {
+    if (this.sources) return;
     if (!Number.isInteger(year) || year > new Date().getUTCFullYear())
       throw new Error('Invalid annual reset period');
     if (
@@ -319,111 +324,117 @@ export class LoyaltyExpirationService {
         errorMessage: ERROR_MESSAGES.INVALID_POINT_COMMAND,
       };
     try {
-      return await withTransactionRetry(this.prisma, async (trx) => {
-        const profileLocked = await lockLoyaltyProfile(trx, command.userId);
-        const replay = await replayPointCommand(trx, command);
-        if (replay) return replay;
+      return await withTransactionRetry(
+        this.prisma,
+        async (trx) => {
+          const profileLocked = await lockLoyaltyProfile(trx, command.userId);
+          const replay = await replayPointCommand(trx, command);
+          if (replay) return replay;
+          if (this.sources && profileLocked)
+            return refundCheckoutPoints(trx, command, this.sources);
 
-        const profile = profileLocked
-          ? await trx.loyaltyProfile.findUnique({ where: { userId } })
-          : null;
-        if (!profile)
-          return {
-            success: false,
-            balanceAfter: 0,
-            errorMessage: ERROR_MESSAGES.PROFILE_NOT_FOUND,
-          };
+          const profile = profileLocked
+            ? await trx.loyaltyProfile.findUnique({ where: { userId } })
+            : null;
+          if (!profile)
+            return {
+              success: false,
+              balanceAfter: 0,
+              errorMessage: ERROR_MESSAGES.PROFILE_NOT_FOUND,
+            };
 
-        const debits = await trx.pointsTransaction.findMany({
-          where: {
-            userId: command.userId,
-            orderId: command.orderId,
-            type: PointsTransactionType.BURN_DISCOUNT,
-            points: { lt: 0 },
-          },
-          select: { id: true, points: true },
-          take: 2,
-        });
-        if (debits.length === 0)
-          return {
-            success: false,
-            balanceAfter: 0,
-            errorMessage: ERROR_MESSAGES.REFUND_DEBIT_NOT_FOUND,
-          };
-        const debit = debits[0];
-        if (debits.length !== 1 || !debit)
-          return {
-            success: false,
-            balanceAfter: 0,
-            errorMessage: ERROR_MESSAGES.REFUND_RECONCILIATION,
-          };
-        const priorRefund = await trx.pointsTransaction.findFirst({
-          where: {
-            userId: command.userId,
-            orderId: command.orderId,
-            type: PointsTransactionType.REFUND,
-          },
-          select: { id: true },
-        });
-        const checkout = await trx.checkoutDebit.findUnique({
-          where: { debitId: debit.id },
-        });
-        if (priorRefund || checkout?.refundId)
-          return {
-            success: false,
-            balanceAfter: 0,
-            errorMessage: ERROR_MESSAGES.REFUND_ALREADY_COMPENSATED,
-          };
-        if (!checkout)
-          return {
-            success: false,
-            balanceAfter: 0,
-            errorMessage: ERROR_MESSAGES.REFUND_RECONCILIATION,
-          };
-        if (amount !== -debit.points)
-          return {
-            success: false,
-            balanceAfter: 0,
-            errorMessage: ERROR_MESSAGES.REFUND_AMOUNT_MISMATCH,
-          };
+          const debits = await trx.pointsTransaction.findMany({
+            where: {
+              userId: command.userId,
+              orderId: command.orderId,
+              type: PointsTransactionType.BURN_DISCOUNT,
+              points: { lt: 0 },
+            },
+            select: { id: true, points: true },
+            take: 2,
+          });
+          if (debits.length === 0)
+            return {
+              success: false,
+              balanceAfter: 0,
+              errorMessage: ERROR_MESSAGES.REFUND_DEBIT_NOT_FOUND,
+            };
+          const debit = debits[0];
+          if (debits.length !== 1 || !debit)
+            return {
+              success: false,
+              balanceAfter: 0,
+              errorMessage: ERROR_MESSAGES.REFUND_RECONCILIATION,
+            };
+          const priorRefund = await trx.pointsTransaction.findFirst({
+            where: {
+              userId: command.userId,
+              orderId: command.orderId,
+              type: PointsTransactionType.REFUND,
+            },
+            select: { id: true },
+          });
+          const checkout = await trx.checkoutDebit.findUnique({
+            where: { debitId: debit.id },
+          });
+          if (priorRefund || checkout?.refundId)
+            return {
+              success: false,
+              balanceAfter: 0,
+              errorMessage: ERROR_MESSAGES.REFUND_ALREADY_COMPENSATED,
+            };
+          if (!checkout)
+            return {
+              success: false,
+              balanceAfter: 0,
+              errorMessage: ERROR_MESSAGES.REFUND_RECONCILIATION,
+            };
+          if (amount !== -debit.points)
+            return {
+              success: false,
+              balanceAfter: 0,
+              errorMessage: ERROR_MESSAGES.REFUND_AMOUNT_MISMATCH,
+            };
 
-        const now = new Date();
-        if (!profile.balanceExpiresAt || profile.balanceExpiresAt <= now) {
-          await expireLockedBalance(trx, profile, now);
-          return {
-            success: false,
-            balanceAfter: 0,
-            errorMessage: ERROR_MESSAGES.REFUND_RECONCILIATION,
-          };
-        }
-        const newBalance = profile.balance - debit.points;
-        const racedReplay = await claimPointCommand(trx, command, newBalance);
-        if (racedReplay) return racedReplay;
+          const now = new Date();
+          if (!profile.balanceExpiresAt || profile.balanceExpiresAt <= now) {
+            await expireLockedBalance(trx, profile, now);
+            return {
+              success: false,
+              balanceAfter: 0,
+              errorMessage: ERROR_MESSAGES.REFUND_RECONCILIATION,
+            };
+          }
+          const newBalance = profile.balance - debit.points;
+          const racedReplay = await claimPointCommand(trx, command, newBalance);
+          if (racedReplay) return racedReplay;
 
-        await trx.loyaltyProfile.update({
-          where: { userId },
-          data: { balance: newBalance },
-        });
+          await trx.loyaltyProfile.update({
+            where: { userId },
+            data: { balance: newBalance },
+          });
 
-        const refund = await trx.pointsTransaction.create({
-          data: {
-            userId,
-            type: PointsTransactionType.REFUND,
-            points: amount,
-            balanceAfter: newBalance,
-            orderId,
-            description: `Refund for failed order ${orderId}`,
-          },
-        });
-        const linked = await trx.checkoutDebit.updateMany({
-          where: { debitId: debit.id, refundId: null },
-          data: { refundId: refund.id },
-        });
-        if (linked.count !== 1)
-          throw new Error('Checkout compensation ownership changed');
+          const refund = await trx.pointsTransaction.create({
+            data: {
+              userId,
+              type: PointsTransactionType.REFUND,
+              points: amount,
+              balanceAfter: newBalance,
+              orderId,
+              description: `Refund for failed order ${orderId}`,
+            },
+          });
+          const linked = await trx.checkoutDebit.updateMany({
+            where: { debitId: debit.id, refundId: null },
+            data: { refundId: refund.id },
+          });
+          if (linked.count !== 1)
+            throw new Error('Checkout compensation ownership changed');
 
-        return { success: true, balanceAfter: newBalance, errorMessage: '' };
-      });
+          return { success: true, balanceAfter: newBalance, errorMessage: '' };
+        },
+        this.sources?.transactionOptions,
+      );
     } catch (error) {
       this.logger.error(
         `Failed to refund points for order ${orderId}: ${error}`,

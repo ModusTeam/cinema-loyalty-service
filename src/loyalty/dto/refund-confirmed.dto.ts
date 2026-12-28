@@ -26,24 +26,22 @@ function requireUuid(value: unknown): string {
   return value.toLowerCase();
 }
 
-function parsePaidAmount(value: unknown): {
-  numeric: number;
-  normalized: string;
-} {
-  if (typeof value === 'number') {
-    if (!Number.isFinite(value) || value < 0) {
-      throw new PermanentMessageError('INVALID_REFUND_PAYLOAD');
-    }
-    return { numeric: value, normalized: value.toFixed(2) };
+function parsePaidAmount(value: unknown): string {
+  const raw = typeof value === 'number' ? String(value) : value;
+  if (typeof raw !== 'string' || !/^\d+(\.\d{1,2})?$/.test(raw.trim())) {
+    throw new PermanentMessageError('INVALID_REFUND_PAYLOAD');
   }
-  if (typeof value === 'string' && /^\d+(\.\d{1,2})?$/.test(value.trim())) {
-    const parsed = Number(value.trim());
-    if (!Number.isFinite(parsed) || parsed < 0) {
-      throw new PermanentMessageError('INVALID_REFUND_PAYLOAD');
-    }
-    return { numeric: parsed, normalized: parsed.toFixed(2) };
+  const [whole, fraction = ''] = raw.trim().split('.');
+  const units = whole.replace(/^0+(?=\d)/, '');
+  const cents = fraction.padEnd(2, '0');
+  // Decimal(18,2). Larger exact amounts must arrive as strings.
+  if (
+    units.length > 16 ||
+    (typeof value === 'number' && !Number.isSafeInteger(Number(units + cents)))
+  ) {
+    throw new PermanentMessageError('INVALID_REFUND_PAYLOAD');
   }
-  throw new PermanentMessageError('INVALID_REFUND_PAYLOAD');
+  return `${units}.${cents}`;
 }
 
 export function parseRefundConfirmedV1(
@@ -64,10 +62,10 @@ export function parseRefundConfirmedV1(
   const userId = requireUuid(raw.userId);
   const sessionId = requireUuid(raw.sessionId);
 
-  const { numeric, normalized } = parsePaidAmount(raw.paidAmount);
+  const normalized = parsePaidAmount(raw.paidAmount);
 
   let currency: string | null;
-  if (numeric === 0) {
+  if (normalized === '0.00') {
     if (raw.currency !== null && raw.currency !== undefined) {
       throw new PermanentMessageError('INVALID_REFUND_PAYLOAD');
     }

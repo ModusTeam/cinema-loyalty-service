@@ -36,8 +36,8 @@ export async function expireLockedBalance(
 
 export function addYears(date: Date, years: number): Date {
   const result = new Date(date);
-  const month = result.getMonth();
-  result.setFullYear(result.getFullYear() + years);
-  if (result.getMonth() !== month) result.setDate(0);
+  const month = result.getUTCMonth();
+  result.setUTCFullYear(result.getUTCFullYear() + years);
+  if (result.getUTCMonth() !== month) result.setUTCDate(0);
   return result;
 }

@@ -103,25 +103,54 @@ model ProcessedEvent {
   orderId          String?           @map("order_id") @db.Uuid
   amount           Int?
   balanceAfter     Int?              @map("balance_after")
+  refundNetBalance Int?              @map("refund_net_balance")
   pointRedemption  PointRedemption?
   pointRestoration PointRestoration?
 
   @@map("processed_events")
 }
 
-model PointsTransaction {
-  id           String   @id @default(uuid()) @db.Uuid
-  userId       String   @map("user_id") @db.Uuid
-  type         String   @db.VarChar(20)
-  points       Int
-  balanceAfter Int      @map("balance_after")
-  orderId      String?  @map("order_id") @db.Uuid
-  description  String?  @db.Text
-  createdAt    DateTime @default(now()) @map("created_at") @db.Timestamptz()
+model PointDebt {
+  id String @id @default(uuid()) @db.Uuid
+  userId String @map("user_id") @db.Uuid
+  originRef String @map("origin_ref") @db.VarChar(128)
+  amount Int
+  settled Int @default(0)
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+  settlements PointDebtSettlement[]
+  @@unique([userId,originRef])
+  @@index([userId,createdAt,id])
+  @@map("point_debts")
+}
 
-  checkoutDebit    CheckoutDebit?    @relation("CheckoutDebit")
-  checkoutRefund   CheckoutDebit?    @relation("CheckoutRefund")
-  pointRestoration PointRestoration?
+model PointDebtSettlement {
+  debtId String @map("debt_id") @db.Uuid
+  transactionId String @map("transaction_id") @db.Uuid
+  amount Int
+  debt PointDebt @relation(fields:[debtId],references:[id],onDelete:Restrict)
+  ledger PointsTransaction @relation(fields:[transactionId],references:[id],onDelete:Restrict)
+  @@id([debtId,transactionId])
+  @@map("point_debt_settlements")
+}
+
+model PointsTransaction {
+  debtSettlements PointDebtSettlement[]
+  id                  String            @id @default(uuid()) @db.Uuid
+  userId              String            @map("user_id") @db.Uuid
+  type                String            @db.VarChar(20)
+  points              Int
+  balanceAfter        Int               @map("balance_after")
+  orderId             String?           @map("order_id") @db.Uuid
+  description         String?           @db.Text
+  createdAt           DateTime          @default(now()) @map("created_at") @db.Timestamptz()
+  sourceExpiryEntryId String?           @unique @map("source_expiry_entry_id") @db.Uuid
+  sourceExpiryEntry   PointExpiryEntry? @relation("ExpiryLedgerBirth", fields: [sourceExpiryEntryId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+
+  checkoutDebit           CheckoutDebit?               @relation("CheckoutDebit")
+  checkoutRefund          CheckoutDebit?               @relation("CheckoutRefund")
+  pointRestoration        PointRestoration?
+  pointExpiryApplication  PointExpiryEntryApplication? @relation("ExpiryApplicationLedger")
+  expiryOriginApplication PointExpiryEntryApplication? @relation("ExpiryOriginApplication", fields: [sourceExpiryEntryId], references: [entryId], onDelete: Restrict, onUpdate: Restrict, map: "points_transactions_expiry_origin_application_fkey")
 
   @@index([userId])
   @@index([createdAt])
@@ -441,14 +470,15 @@ model PointRestorationSplit {
 }
 
 model PointExpiryOperation {
-  userId      String             @map("user_id") @db.Uuid
-  operationId String             @map("operation_id") @db.Uuid
-  sourceId    String             @map("source_id") @db.Uuid
-  decisionAt  DateTime           @map("decision_at") @db.Timestamptz(3)
+  userId      String                  @map("user_id") @db.Uuid
+  operationId String                  @map("operation_id") @db.Uuid
+  sourceId    String                  @map("source_id") @db.Uuid
+  decisionAt  DateTime                @map("decision_at") @db.Timestamptz(3)
   amount      Int
-  applied     Int                @default(0)
-  source      PointSource        @relation(fields: [userId, sourceId], references: [userId, sourceId], onDelete: Restrict)
+  applied     Int                     @default(0)
+  source      PointSource             @relation(fields: [userId, sourceId], references: [userId, sourceId], onDelete: Restrict)
   entries     PointExpiryEntry[]
+  application PointExpiryApplication?
 
   @@id([userId, operationId])
   @@unique([userId, operationId, sourceId])
@@ -457,23 +487,85 @@ model PointExpiryOperation {
 }
 
 model PointExpiryEntry {
-  id              String               @id @db.Uuid
-  userId          String               @map("user_id") @db.Uuid
-  operationId     String               @map("operation_id") @db.Uuid
-  sourceId        String               @map("source_id") @db.Uuid
-  bucket          String               @db.VarChar(8)
+  id              String                       @id @db.Uuid
+  userId          String                       @map("user_id") @db.Uuid
+  operationId     String                       @map("operation_id") @db.Uuid
+  sourceId        String                       @map("source_id") @db.Uuid
+  bucket          String                       @db.VarChar(8)
   amount          Int
-  deadline        DateTime             @db.Timestamptz(3)
-  creditWatermark BigInt               @map("credit_watermark")
-  operation       PointExpiryOperation @relation(fields: [userId, operationId, sourceId], references: [userId, operationId, sourceId], onDelete: Restrict)
+  deadline        DateTime                     @db.Timestamptz(3)
+  creditWatermark BigInt                       @map("credit_watermark")
+  operation       PointExpiryOperation         @relation(fields: [userId, operationId, sourceId], references: [userId, operationId, sourceId], onDelete: Restrict)
+  application     PointExpiryEntryApplication?
+  ledgerBirth     PointsTransaction?           @relation("ExpiryLedgerBirth")
 
   @@unique([userId, sourceId, bucket, creditWatermark])
   @@unique([userId, operationId, bucket])
   @@map("point_expiry_entries")
 }
 
+// Optional append-only bindings: standalone expiry evidence remains unbound.
+model PointExpiryApplication {
+  applicationSequence BigInt                        @unique @default(autoincrement()) @map("application_sequence")
+  userId              String                        @map("user_id") @db.Uuid
+  operationId         String                        @map("operation_id") @db.Uuid
+  balanceBefore       Int                           @map("balance_before")
+  balanceAfter        Int                           @map("balance_after")
+  operation           PointExpiryOperation          @relation(fields: [userId, operationId], references: [userId, operationId], onDelete: Restrict, onUpdate: Restrict)
+  entries             PointExpiryEntryApplication[]
+
+  @@id([userId, operationId])
+  @@index([userId, applicationSequence])
+  @@map("point_expiry_applications")
+}
+
+model PointExpiryEntryApplication {
+  entryId      String                 @id @map("entry_id") @db.Uuid
+  userId       String                 @map("user_id") @db.Uuid
+  operationId  String                 @map("operation_id") @db.Uuid
+  profileDebit Int                    @map("profile_debit")
+  balanceAfter Int                    @map("balance_after")
+  entry        PointExpiryEntry       @relation(fields: [entryId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  ledger       PointsTransaction      @relation("ExpiryApplicationLedger", fields: [entryId], references: [id], onDelete: Restrict, onUpdate: Restrict, map: "point_expiry_entry_applications_ledger_fkey")
+  originLedger PointsTransaction?     @relation("ExpiryOriginApplication")
+  application  PointExpiryApplication @relation(fields: [userId, operationId], references: [userId, operationId], onDelete: Restrict, onUpdate: Restrict)
+
+  @@index([userId, operationId])
+  @@map("point_expiry_entry_applications")
+}
+
 // Passive v2 purchase composition fact (T017): no target VIP/BULK grants until completion.
+model RewardSnapshot {
+  snapshotId String @id @default(uuid()) @map("snapshot_id") @db.Uuid
+  attemptId String @unique @map("attempt_id") @db.Uuid
+  orderId String @map("order_id") @db.Uuid
+  sessionId String @map("session_id") @db.Uuid
+  userId String @map("user_id") @db.Uuid
+  cashMinor BigInt @map("cash_minor")
+  currency String @db.VarChar(3)
+  pointsUsed Int @map("points_used")
+  eventType String @map("event_type") @db.VarChar(16)
+  gold Boolean
+  policyVersion String @map("policy_version") @db.VarChar(64)
+  tier Tier
+  rateBps Int @map("rate_bps")
+  promoBps Int @map("promo_bps")
+  birthdayEligible Boolean @map("birthday_eligible")
+  birthdayDay String? @map("birthday_day") @db.VarChar(10)
+  birthdayExtra Int @map("birthday_extra")
+  customerRevision Int @map("customer_revision")
+  reward Int
+  fixedAt DateTime @map("fixed_at") @db.Timestamptz(3)
+  startDeadline DateTime @map("start_deadline") @db.Timestamptz(3)
+  startedAt DateTime? @map("started_at") @db.Timestamptz(3)
+  releasedAt DateTime? @map("released_at") @db.Timestamptz(3)
+  @@index([userId, birthdayDay])
+  @@map("reward_snapshots")
+}
+
 model PurchaseCompositionFact {
+  paidAmount Decimal? @map("paid_amount") @db.Decimal(18,2)
+  snapshotId String? @unique @map("snapshot_id") @db.Uuid
   eventId        String   @id @map("event_id") @db.Uuid
   orderId        String   @unique @map("order_id") @db.Uuid
   userId         String   @map("user_id") @db.Uuid

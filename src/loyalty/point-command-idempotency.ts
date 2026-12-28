@@ -78,7 +78,7 @@ export async function replayPointCommand(
     throw new Error('Point command result is missing');
   return {
     success: true,
-    balanceAfter: existing.balanceAfter,
+    balanceAfter: existing.refundNetBalance ?? existing.balanceAfter,
     errorMessage: '',
   };
 }
@@ -208,6 +208,7 @@ export async function claimPointCommand(
   tx: Prisma.TransactionClient,
   command: PointCommand,
   balanceAfter: number,
+  refundNetBalance?: number,
 ): Promise<PointCommandResult | undefined> {
   // INSERT ... ON CONFLICT serializes a shared key even for different profiles
   // and generic event writers. Uncommitted claims disappear with the transaction.
@@ -219,6 +220,7 @@ export async function claimPointCommand(
       orderId: command.orderId,
       amount: command.amount,
       balanceAfter,
+      refundNetBalance,
     },
     skipDuplicates: true,
   });

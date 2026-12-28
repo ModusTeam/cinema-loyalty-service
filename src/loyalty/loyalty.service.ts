@@ -1,5 +1,7 @@
+import { isUUID } from 'class-validator';
 import { createHash } from 'node:crypto';
-import { Injectable, Logger } from '@nestjs/common';
+import { Injectable, Logger, Optional } from '@nestjs/common';
+import { SourceAccounting, debitCheckoutPoints } from './points-allocation';
 import { PrismaService } from '../prisma/prisma.service';
 import {
   lockLoyaltyProfile,
@@ -7,6 +9,7 @@ import {
 } from '../prisma/profile-transaction';
 import { Tier } from 'src/generated/prisma/enums';
 import { Prisma } from 'src/generated/prisma/client';
+import { PurchaseRewardService } from './purchase-reward.service';
 import { TicketPurchasedDto } from './dto/ticked-purchased.dto';
 import EventEmitter2 from 'eventemitter2';
 import { RpcException } from '@nestjs/microservices';
@@ -75,9 +78,19 @@ export class LoyaltyService {
     private readonly emitter: EventEmitter2,
     private readonly calculator: LoyaltyCalculatorService,
     private readonly achievementsService: AchievementsService,
+    @Optional() private readonly sources?: SourceAccounting,
+    @Optional() private readonly rewards?: PurchaseRewardService,
   ) {}
 
+  private async sourceBalance(userId: string) {
+    const sources = this.sources;
+    return sources
+      ? withTransactionRetry(this.prisma, (tx) => sources.available(tx, userId))
+      : null;
+  }
+
   async getBalance(userId: string): Promise<GetBalanceResponse> {
+    await this.rewards?.refreshProfile(userId);
     const profile = await this.prisma.loyaltyProfile.upsert({
       where: { userId },
       create: { userId },
@@ -92,7 +105,9 @@ export class LoyaltyService {
     });
 
     return {
-      balance: availableBalance(profile),
+      balance:
+        (await this.sourceBalance(userId))?.balance ??
+        availableBalance(profile),
       lifetimePoints: profile.lifetimePoints,
       yearPoints: profile.yearPoints,
       tier: LoyaltyMapper.toGrpcTier(profile.tier),
@@ -100,12 +115,14 @@ export class LoyaltyService {
   }
 
   async getFullProfile(userId: string): Promise<GetFullProfileResponse> {
+    const qualification = await this.rewards?.refreshProfile(userId);
     const profile = await this.prisma.loyaltyProfile.upsert({
       where: { userId },
       create: { userId },
       update: {},
     });
 
+    const source = await this.sourceBalance(userId);
     const currentMonth = getUtcMonthKey();
     const activeReservations =
       await this.prisma.goldUpgradeReservation.findMany({
@@ -141,12 +158,18 @@ export class LoyaltyService {
     return {
       userId: profile.userId,
       tier: LoyaltyMapper.toGrpcTier(profile.tier),
-      balance: availableBalance(profile),
+      balance: source?.balance ?? availableBalance(profile),
       lifetimePoints: profile.lifetimePoints,
       yearPoints: profile.yearPoints,
       yearVisits: profile.yearVisits,
-      tierExpiresAt: profile.tierExpiresAt?.toISOString() ?? '',
-      balanceExpiresAt: profile.balanceExpiresAt?.toISOString() ?? '',
+      tierExpiresAt:
+        (qualification
+          ? qualification.tierExpiresAt
+          : profile.tierExpiresAt
+        )?.toISOString() ?? '',
+      balanceExpiresAt:
+        (source ? source.expiry : profile.balanceExpiresAt)?.toISOString() ??
+        '',
       isBirthdayWeek: this.calculator.isBirthdayWeek(profile.birthdayDate),
       goldUpgradeAvailable,
       goldUpgradeStatusReason,
@@ -176,70 +199,76 @@ export class LoyaltyService {
       };
 
     try {
-      const result = await withTransactionRetry(this.prisma, async (trx) => {
-        const profileLocked = await lockLoyaltyProfile(trx, command.userId);
-        const replay = await replayPointCommand(trx, command);
-        if (replay) return replay;
-        if (amount < LOYALTY_RULES.MINIMUM_DEDUCTION) {
-          return {
-            success: false,
-            balanceAfter: 0,
-            errorMessage: `Minimum deduction is ${LOYALTY_RULES.MINIMUM_DEDUCTION} points`,
-          };
-        }
+      const result = await withTransactionRetry(
+        this.prisma,
+        async (trx) => {
+          const profileLocked = await lockLoyaltyProfile(trx, command.userId);
+          const replay = await replayPointCommand(trx, command);
+          if (replay) return replay;
+          if (this.sources && profileLocked)
+            return debitCheckoutPoints(trx, command, this.sources);
+          if (amount < LOYALTY_RULES.MINIMUM_DEDUCTION) {
+            return {
+              success: false,
+              balanceAfter: 0,
+              errorMessage: `Minimum deduction is ${LOYALTY_RULES.MINIMUM_DEDUCTION} points`,
+            };
+          }
 
-        const profile = profileLocked
-          ? await trx.loyaltyProfile.findUnique({ where: { userId } })
-          : null;
+          const profile = profileLocked
+            ? await trx.loyaltyProfile.findUnique({ where: { userId } })
+            : null;
 
-        if (!profile) {
-          throw new RpcException({
-            code: GrpcStatus.NOT_FOUND,
-            message: `${ERROR_MESSAGES.PROFILE_NOT_FOUND} ${userId}`,
+          if (!profile) {
+            throw new RpcException({
+              code: GrpcStatus.NOT_FOUND,
+              message: `${ERROR_MESSAGES.PROFILE_NOT_FOUND} ${userId}`,
+            });
+          }
+
+          if (await expireLockedBalance(trx, profile)) {
+            return {
+              success: false,
+              balanceAfter: 0,
+              errorMessage: ERROR_MESSAGES.INSUFFICIENT_POINTS,
+            };
+          }
+          if (profile.balance < amount) {
+            return {
+              success: false,
+              balanceAfter: profile.balance,
+              errorMessage: ERROR_MESSAGES.INSUFFICIENT_POINTS,
+            };
+          }
+
+          const newBalance = profile.balance - amount;
+          const racedReplay = await claimPointCommand(trx, command, newBalance);
+          if (racedReplay) return racedReplay;
+
+          await trx.loyaltyProfile.update({
+            where: { id: profile.id },
+            data: {
+              balance: newBalance,
+              lastActivityAt: new Date(),
+            },
           });
-        }
 
-        if (await expireLockedBalance(trx, profile)) {
-          return {
-            success: false,
-            balanceAfter: 0,
-            errorMessage: ERROR_MESSAGES.INSUFFICIENT_POINTS,
-          };
-        }
-        if (profile.balance < amount) {
-          return {
-            success: false,
-            balanceAfter: profile.balance,
-            errorMessage: ERROR_MESSAGES.INSUFFICIENT_POINTS,
-          };
-        }
+          const debit = await trx.pointsTransaction.create({
+            data: {
+              userId,
+              type: PointsTransactionType.BURN_DISCOUNT,
+              points: -amount,
+              balanceAfter: newBalance,
+              orderId,
+              description: `Redeemed ${amount} pts for order ${orderId}`,
+            },
+          });
+          await trx.checkoutDebit.create({ data: { debitId: debit.id } });
 
-        const newBalance = profile.balance - amount;
-        const racedReplay = await claimPointCommand(trx, command, newBalance);
-        if (racedReplay) return racedReplay;
-
-        await trx.loyaltyProfile.update({
-          where: { id: profile.id },
-          data: {
-            balance: newBalance,
-            lastActivityAt: new Date(),
-          },
-        });
-
-        const debit = await trx.pointsTransaction.create({
-          data: {
-            userId,
-            type: PointsTransactionType.BURN_DISCOUNT,
-            points: -amount,
-            balanceAfter: newBalance,
-            orderId,
-            description: `Redeemed ${amount} pts for order ${orderId}`,
-          },
-        });
-        await trx.checkoutDebit.create({ data: { debitId: debit.id } });
-
-        return { success: true, balanceAfter: newBalance, errorMessage: '' };
-      });
+          return { success: true, balanceAfter: newBalance, errorMessage: '' };
+        },
+        this.sources?.transactionOptions,
+      );
 
       return result;
     } catch (error: unknown) {
@@ -311,6 +340,7 @@ export class LoyaltyService {
             message: `${ERROR_MESSAGES.PROFILE_NOT_FOUND} ${userId}`,
           });
         }
+        await this.rewards?.refresh(tx, userId, new Date());
         const profile = await tx.loyaltyProfile.findUniqueOrThrow({
           where: { userId },
         });
@@ -363,11 +393,23 @@ export class LoyaltyService {
 
   async processTicketPurchase(msg: TicketPurchasedDto): Promise<void> {
     const effectiveSchemaVersion = msg.schemaVersion ?? 1;
+    if (
+      this.rewards &&
+      (!msg.rewardSnapshotId || !Number.isInteger(msg.pointsUsed ?? 0))
+    )
+      throw new PermanentMessageError('INVALID_PURCHASE_PAYLOAD');
     if (effectiveSchemaVersion !== 1 && effectiveSchemaVersion !== 2) {
       throw new PermanentMessageError('INVALID_PURCHASE_PAYLOAD');
     }
+    if (
+      msg.rewardSnapshotId != null &&
+      (effectiveSchemaVersion !== 2 || !isUUID(msg.rewardSnapshotId))
+    )
+      throw new PermanentMessageError('INVALID_PURCHASE_PAYLOAD');
     if (effectiveSchemaVersion === 2) {
       if (
+        !isUUID(msg.sessionId) ||
+        !Number.isFinite(Date.parse(msg.purchasedAt)) ||
         typeof msg.ticketCount !== 'number' ||
         !Number.isInteger(msg.ticketCount) ||
         msg.ticketCount <= 0 ||
@@ -410,200 +452,237 @@ export class LoyaltyService {
                 msg.paidAmount,
                 msg.pointsUsed,
                 msg.eventType,
-                msg.seatClass,
+                null,
                 msg.ticketCount,
                 msg.vipTicketCount,
-                msg.sessionId?.toLowerCase() ?? null,
-                msg.purchasedAt,
+                msg.sessionId?.toLowerCase(),
+                new Date(msg.purchasedAt).toISOString(),
+                ...(msg.rewardSnapshotId
+                  ? [msg.rewardSnapshotId.toLowerCase()]
+                  : []),
               ],
         ),
       )
       .digest('hex');
     try {
-      await withTransactionRetry(this.prisma, async (trx) => {
-        await lockLoyaltyProfile(trx, msg.userId, true);
-        const alreadyProcessed = await trx.processedEvent.findUnique({
-          where: { eventId: msg.eventId },
-        });
-
-        if (alreadyProcessed) {
-          // Older rows have no fingerprint. Preserve their original deduplication.
-          if (
-            alreadyProcessed.operation !== null ||
-            (alreadyProcessed.purchaseFingerprint != null &&
-              alreadyProcessed.purchaseFingerprint !== purchaseFingerprint)
-          )
-            throw new PermanentMessageError(
-              'PURCHASE_IDEMPOTENCY_CONFLICT',
-              ERROR_MESSAGES.IDEMPOTENCY_CONFLICT,
-            );
-          this.logger.warn(`Event ${msg.eventId} already processed. Skipping.`);
-          return;
-        }
-
-        const profile = await currentStatsProfile(trx, msg.userId);
-        const pointsUsed = await this.resolvePointsUsedForOrder(msg, trx);
-        const multiplier = this.calculator.resolveMultiplier(
-          profile,
-          msg.eventType,
-        );
-        const actualAmountToReward = msg.paidAmount ?? msg.totalAmount;
-        const pointsEarned =
-          pointsUsed > 0 ? 0 : Math.floor(actualAmountToReward * multiplier);
-
-        const expired = await expireLockedBalance(trx, profile);
-        const newBalance = (expired ? 0 : profile.balance) + pointsEarned;
-        const newLifetime = profile.lifetimePoints + pointsEarned;
-        const newYearPoints = profile.yearPoints + pointsEarned;
-        const newYearVisits = profile.yearVisits + 1;
-
-        assertAccountingInteger(pointsEarned);
-        assertAccountingInteger(newYearVisits);
-        if (pointsEarned > 0) {
-          assertAccountingInteger(newBalance);
-          assertAccountingInteger(newLifetime);
-          assertAccountingInteger(newYearPoints);
-        }
-
-        const newTier = this.calculator.resolveNewTier(
-          profile.tier,
-          newYearVisits,
-          newYearPoints,
-        );
-        const now = new Date();
-
-        await trx.loyaltyProfile.update({
-          where: { id: profile.id },
-          data: {
-            yearVisits: newYearVisits,
-            tier: newTier,
-            lastActivityAt: now,
-            ...(pointsEarned > 0
-              ? {
-                  balance: newBalance,
-                  lifetimePoints: newLifetime,
-                  yearPoints: newYearPoints,
-                  balanceExpiresAt: this.calculator.addYears(now, 1),
-                }
-              : {}),
-          },
-        });
-
-        if (pointsEarned > 0) {
-          await trx.pointsTransaction.create({
-            data: {
-              userId: msg.userId,
-              type: this.calculator.resolveTransactionType(msg.eventType),
-              points: pointsEarned,
-              balanceAfter: newBalance,
-              orderId: msg.orderId,
-              description: `Earned ${pointsEarned} pts for order ${msg.orderId} (${msg.eventType})`,
-            },
+      await withTransactionRetry(
+        this.prisma,
+        async (trx) => {
+          await lockLoyaltyProfile(trx, msg.userId, true);
+          const alreadyProcessed = await trx.processedEvent.findUnique({
+            where: { eventId: msg.eventId },
           });
-        }
 
-        await trx.processedEvent.create({
-          data: { eventId: msg.eventId, purchaseFingerprint },
-        });
-
-        if (effectiveSchemaVersion === 2) {
-          const existingComposition =
-            await trx.purchaseCompositionFact.findUnique({
-              where: { orderId: msg.orderId },
-            });
-          if (existingComposition) {
-            const sameFact =
-              existingComposition.eventId.toLowerCase() ===
-                msg.eventId.toLowerCase() &&
-              existingComposition.userId.toLowerCase() ===
-                msg.userId.toLowerCase() &&
-              existingComposition.ticketCount === msg.ticketCount &&
-              existingComposition.vipTicketCount === msg.vipTicketCount;
-            if (!sameFact) {
+          if (alreadyProcessed) {
+            // Older rows have no fingerprint. Preserve their original deduplication.
+            if (
+              alreadyProcessed.operation !== null ||
+              (alreadyProcessed.purchaseFingerprint != null &&
+                alreadyProcessed.purchaseFingerprint !== purchaseFingerprint)
+            )
               throw new PermanentMessageError(
                 'PURCHASE_IDEMPOTENCY_CONFLICT',
                 ERROR_MESSAGES.IDEMPOTENCY_CONFLICT,
               );
-            }
-          } else {
-            await trx.purchaseCompositionFact.create({
-              data: {
-                eventId: msg.eventId,
-                orderId: msg.orderId,
-                userId: msg.userId,
-                sessionId: msg.sessionId ?? null,
-                schemaVersion: 2,
-                ticketCount: msg.ticketCount!,
-                vipTicketCount: msg.vipTicketCount!,
-                purchasedAt: new Date(msg.purchasedAt),
-              },
-            });
+            this.logger.warn(
+              `Event ${msg.eventId} already processed. Skipping.`,
+            );
+            return;
           }
-        }
 
-        if (pointsEarned > 0) {
-          this.logger.log(
-            `[${msg.userId}] +${pointsEarned} pts | balance: ${newBalance} | tier: ${newTier}`,
+          const pointsUsed = await this.resolvePointsUsedForOrder(msg, trx);
+          const snapshot = await trx.rewardSnapshot.findFirst({
+            where: { orderId: msg.orderId, releasedAt: null },
+          });
+          if (snapshot || msg.rewardSnapshotId) {
+            if (
+              !snapshot ||
+              !snapshot.startedAt ||
+              snapshot.snapshotId !== msg.rewardSnapshotId?.toLowerCase() ||
+              snapshot.userId !== msg.userId.toLowerCase() ||
+              snapshot.sessionId !== msg.sessionId?.toLowerCase() ||
+              snapshot.eventType !== String(msg.eventType) ||
+              snapshot.pointsUsed !== pointsUsed ||
+              msg.paidAmount == null ||
+              !new Prisma.Decimal(msg.paidAmount)
+                .times(100)
+                .equals(snapshot.cashMinor.toString())
+            ) {
+              throw new PermanentMessageError('PURCHASE_IDEMPOTENCY_CONFLICT');
+            }
+          }
+          await trx.processedEvent.create({
+            data: { eventId: msg.eventId, purchaseFingerprint },
+          });
+
+          if (effectiveSchemaVersion === 2) {
+            const existingComposition =
+              await trx.purchaseCompositionFact.findUnique({
+                where: { orderId: msg.orderId },
+              });
+            if (existingComposition) {
+              const sameFact =
+                existingComposition.eventId.toLowerCase() ===
+                  msg.eventId.toLowerCase() &&
+                existingComposition.userId.toLowerCase() ===
+                  msg.userId.toLowerCase() &&
+                existingComposition.sessionId?.toLowerCase() ===
+                  msg.sessionId?.toLowerCase() &&
+                existingComposition.ticketCount === msg.ticketCount &&
+                existingComposition.vipTicketCount === msg.vipTicketCount;
+              if (!sameFact) {
+                throw new PermanentMessageError(
+                  'PURCHASE_IDEMPOTENCY_CONFLICT',
+                  ERROR_MESSAGES.IDEMPOTENCY_CONFLICT,
+                );
+              }
+            } else {
+              await trx.purchaseCompositionFact.create({
+                data: {
+                  eventId: msg.eventId,
+                  orderId: msg.orderId,
+                  userId: msg.userId,
+                  sessionId: msg.sessionId ?? null,
+                  schemaVersion: 2,
+                  snapshotId: msg.rewardSnapshotId ?? null,
+                  paidAmount: msg.paidAmount ?? null,
+                  ticketCount: msg.ticketCount!,
+                  vipTicketCount: msg.vipTicketCount!,
+                  purchasedAt: new Date(msg.purchasedAt),
+                },
+              });
+            }
+          }
+
+          if (this.rewards) return;
+          const at = await this.sources?.settle(trx, msg.userId);
+          const profile = await currentStatsProfile(trx, msg.userId);
+          const multiplier = this.calculator.resolveMultiplier(
+            profile,
+            msg.eventType,
           );
-        } else {
-          this.logger.log(
-            `[${msg.userId}] No points earned for order ${msg.orderId} because ${pointsUsed} loyalty points were used | tier: ${newTier}`,
+          const actualAmountToReward = msg.paidAmount ?? msg.totalAmount;
+          const pointsEarned =
+            pointsUsed > 0 ? 0 : Math.floor(actualAmountToReward * multiplier);
+
+          const expired = at ? false : await expireLockedBalance(trx, profile);
+          const newBalance = (expired ? 0 : profile.balance) + pointsEarned;
+          const newLifetime = profile.lifetimePoints + pointsEarned;
+          const newYearPoints = profile.yearPoints + pointsEarned;
+          const newYearVisits = profile.yearVisits + 1;
+
+          assertAccountingInteger(pointsEarned);
+          assertAccountingInteger(newYearVisits);
+          if (pointsEarned > 0) {
+            assertAccountingInteger(newBalance);
+            assertAccountingInteger(newLifetime);
+            assertAccountingInteger(newYearPoints);
+          }
+
+          const newTier = this.calculator.resolveNewTier(
+            profile.tier,
+            newYearVisits,
+            newYearPoints,
           );
-        }
+          const now = new Date();
 
-        if (newTier !== profile.tier) {
-          const upgradePayload = {
-            userId: msg.userId,
-            oldTier: profile.tier,
-            newTier,
-          };
-
-          await trx.outboxEvent.create({
+          await trx.loyaltyProfile.update({
+            where: { id: profile.id },
             data: {
-              type: OutboxEventType.TIER_UPGRADED,
-              payload: upgradePayload,
-              aggregateType: AggregateType.LOYALTY_PROFILE,
-              aggregateId: msg.userId,
+              yearVisits: newYearVisits,
+              tier: newTier,
+              lastActivityAt: now,
+              ...(pointsEarned > 0
+                ? {
+                    balance: newBalance,
+                    lifetimePoints: newLifetime,
+                    yearPoints: newYearPoints,
+                    balanceExpiresAt: this.calculator.addYears(now, 1),
+                  }
+                : {}),
             },
           });
 
-          this.logger.log(
-            `[${msg.userId}] Tier upgraded: ${profile.tier} → ${newTier}. Event saved to Outbox.`,
-          );
-        }
+          if (pointsEarned > 0) {
+            const credit = await trx.pointsTransaction.create({
+              data: {
+                userId: msg.userId,
+                type: this.calculator.resolveTransactionType(msg.eventType),
+                points: pointsEarned,
+                balanceAfter: newBalance,
+                orderId: msg.orderId,
+                description: `Earned ${pointsEarned} pts for order ${msg.orderId} (${msg.eventType})`,
+              },
+            });
+            if (this.sources && at) await this.sources.record(trx, credit, at);
+          }
 
-        const metadata = {
-          amount: msg.totalAmount,
-          pointsUsed,
-          ...(msg.paidAmount !== undefined
-            ? { paidAmount: msg.paidAmount }
-            : {}),
-        };
-        await this.achievementsService.saveDispatchIntents(trx, [
-          {
-            eventId: msg.orderId,
-            userId: msg.userId,
-            actionType: AchievementAction.TICKET_PURCHASED,
-            metadata: {
-              ...metadata,
-              eventType: msg.eventType,
-              ...(msg.seatClass !== undefined
-                ? { seatClass: msg.seatClass }
-                : {}),
+          if (pointsEarned > 0) {
+            this.logger.log(
+              `[${msg.userId}] +${pointsEarned} pts | balance: ${newBalance} | tier: ${newTier}`,
+            );
+          } else {
+            this.logger.log(
+              `[${msg.userId}] No points earned for order ${msg.orderId} because ${pointsUsed} loyalty points were used | tier: ${newTier}`,
+            );
+          }
+
+          if (newTier !== profile.tier) {
+            const upgradePayload = {
+              userId: msg.userId,
+              oldTier: profile.tier,
+              newTier,
+            };
+
+            await trx.outboxEvent.create({
+              data: {
+                type: OutboxEventType.TIER_UPGRADED,
+                payload: upgradePayload,
+                aggregateType: AggregateType.LOYALTY_PROFILE,
+                aggregateId: msg.userId,
+              },
+            });
+
+            this.logger.log(
+              `[${msg.userId}] Tier upgraded: ${profile.tier} → ${newTier}. Event saved to Outbox.`,
+            );
+          }
+
+          const metadata = {
+            amount: msg.totalAmount,
+            pointsUsed,
+            ...(msg.paidAmount !== undefined
+              ? { paidAmount: msg.paidAmount }
+              : {}),
+          };
+          await this.achievementsService.saveDispatchIntents(trx, [
+            {
+              eventId: msg.orderId,
+              userId: msg.userId,
+              actionType: AchievementAction.TICKET_PURCHASED,
+              metadata: {
+                ...metadata,
+                eventType: msg.eventType,
+                ...(effectiveSchemaVersion === 1 && msg.seatClass !== undefined
+                  ? { seatClass: msg.seatClass }
+                  : {}),
+              },
             },
-          },
-          ...(msg.seatClass === 'VIP'
-            ? [
-                {
-                  eventId: `${msg.orderId}_vip`,
-                  userId: msg.userId,
-                  actionType: AchievementAction.VIP_SEAT_BOUGHT,
-                  metadata,
-                },
-              ]
-            : []),
-        ]);
-      });
+            ...(effectiveSchemaVersion === 1 && msg.seatClass === 'VIP'
+              ? [
+                  {
+                    eventId: `${msg.orderId}_vip`,
+                    userId: msg.userId,
+                    actionType: AchievementAction.VIP_SEAT_BOUGHT,
+                    metadata,
+                  },
+                ]
+              : []),
+          ]);
+        },
+        this.sources?.transactionOptions,
+      );
+      await this.rewards?.reconcile(msg.userId);
     } catch (error: unknown) {
       this.logger.error(
         `operation=TicketPurchased code=${classifyMessageFailure(error).code}`,
@@ -624,21 +703,25 @@ export class LoyaltyService {
     const isBirthdayToday = isSameUtcMonthDay(birthdayDate, now);
 
     try {
-      const result = await withTransactionRetry(this.prisma, async (trx) => {
-        await lockLoyaltyProfile(trx, msg.userId, true);
-        await trx.loyaltyProfile.update({
-          where: { userId: msg.userId },
-          data: {
-            birthdayDate,
-          },
-        });
+      const result = await withTransactionRetry(
+        this.prisma,
+        async (trx) => {
+          await lockLoyaltyProfile(trx, msg.userId, true);
+          await trx.loyaltyProfile.update({
+            where: { userId: msg.userId },
+            data: {
+              birthdayDate,
+            },
+          });
 
-        if (!isBirthdayToday) {
-          return { status: 'saved' as const };
-        }
+          if (!isBirthdayToday) {
+            return { status: 'saved' as const };
+          }
 
-        return this.grantBirthdayBonusInTransaction(trx, msg.userId, now);
-      });
+          return this.grantBirthdayBonusInTransaction(trx, msg.userId, now);
+        },
+        this.sources?.transactionOptions,
+      );
 
       this.logBirthdayGrantResult(msg.userId, result, grantYear);
     } catch (error: unknown) {
@@ -724,12 +807,18 @@ export class LoyaltyService {
 
     const pointsToDeduct = Math.floor(
       Math.min(
-        profile ? availableBalance(profile) : 0,
+        profile
+          ? ((await this.sourceBalance(userId))?.balance ??
+              availableBalance(profile))
+          : 0,
         orderAmount * LOYALTY_RULES.MAX_DISCOUNT_FRACTION,
       ),
     );
 
-    if (pointsToDeduct < LOYALTY_RULES.MINIMUM_DEDUCTION) {
+    if (
+      pointsToDeduct <
+      (this.sources?.minimum ?? LOYALTY_RULES.MINIMUM_DEDUCTION)
+    ) {
       return {
         isAllowed: false,
         pointsToDeduct: 0,
@@ -806,7 +895,7 @@ export class LoyaltyService {
     }>;
     totalCount: number;
   }> {
-    const take = Math.min(Math.max(limit, 1), 100);
+    const take = Math.min(Math.max(limit || 20, 1), 100);
     const offset = Math.max(skip, 0);
 
     const [transactions, totalCount] = await this.prisma.$transaction([
@@ -840,12 +929,16 @@ export class LoyaltyService {
     now: Date,
   ): Promise<BirthdayGrantResult> {
     try {
-      return await withTransactionRetry(this.prisma, async (trx) => {
-        if (!(await lockLoyaltyProfile(trx, userId))) {
-          return { status: 'profile_not_found' as const };
-        }
-        return this.grantBirthdayBonusInTransaction(trx, userId, now);
-      });
+      return await withTransactionRetry(
+        this.prisma,
+        async (trx) => {
+          if (!(await lockLoyaltyProfile(trx, userId))) {
+            return { status: 'profile_not_found' as const };
+          }
+          return this.grantBirthdayBonusInTransaction(trx, userId, now);
+        },
+        this.sources?.transactionOptions,
+      );
     } catch (error: unknown) {
       if (this.isUniqueConstraintError(error)) {
         return { status: 'already_granted' };
@@ -891,22 +984,25 @@ export class LoyaltyService {
       return { status: 'not_birthday' };
     }
 
-    const current = await currentStatsProfile(trx, userId);
-    await expireLockedBalance(trx, current);
+    const at = await this.sources?.settle(trx, userId);
+    const current = at ? profile : await currentStatsProfile(trx, userId);
+    if (!at) await expireLockedBalance(trx, current);
     const points = LOYALTY_RULES.BIRTHDAY_BONUS_POINTS;
     const newYearPoints = current.yearPoints + points;
-    const newTier = this.calculator.resolveNewTier(
-      current.tier,
-      current.yearVisits,
-      newYearPoints,
-    );
+    const newTier = at
+      ? current.tier
+      : this.calculator.resolveNewTier(
+          current.tier,
+          current.yearVisits,
+          newYearPoints,
+        );
 
     const updatedProfile = await trx.loyaltyProfile.update({
       where: { id: profile.id },
       data: {
         balance: { increment: points },
         lifetimePoints: { increment: points },
-        yearPoints: { increment: points },
+        yearPoints: { increment: at ? 0 : points },
         tier: newTier,
         lastActivityAt: now,
         balanceExpiresAt: this.calculator.addYears(now, 1),
@@ -923,6 +1019,8 @@ export class LoyaltyService {
       },
     });
 
+    if (this.sources && at)
+      updatedProfile.balance = await this.sources.record(trx, transaction, at);
     await trx.userBonusGrant.create({
       data: {
         userId,

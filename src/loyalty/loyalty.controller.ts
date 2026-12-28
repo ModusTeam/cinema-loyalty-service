@@ -17,6 +17,13 @@ import {
   UseFilters,
 } from '@nestjs/common';
 import { GrpcMethod, Payload } from '@nestjs/microservices';
+import {
+  RewardSnapshotService,
+  prepareSchema,
+  transitionSchema,
+  type Prepare,
+  type Transition,
+} from './reward-snapshot.service';
 import { LoyaltyService } from './loyalty.service';
 import { LoyaltyExpirationService } from './loyalty-expiration.service';
 import { GrpcApiKeyGuard } from 'src/guards/grpc-api-key.guard';
@@ -38,12 +45,25 @@ import { AdminLoyaltyService } from './admin-loyalty.service';
 @UseFilters(GrpcExceptionFilter)
 export class LoyaltyController {
   constructor(
+    private readonly rewards: RewardSnapshotService,
     private readonly loyaltyService: LoyaltyService,
     private readonly loyaltyExpiration: LoyaltyExpirationService,
 
     @Inject(forwardRef(() => AdminLoyaltyService))
     private readonly adminLoyaltyService: AdminLoyaltyService,
   ) {}
+
+  @GrpcMethod('LoyaltyService', 'PrepareReward')
+  prepareReward(@Payload(new GrpcRequestPipe(prepareSchema)) command: Prepare) {
+    return this.rewards.prepare(command);
+  }
+
+  @GrpcMethod('LoyaltyService', 'TransitionReward')
+  transitionReward(
+    @Payload(new GrpcRequestPipe(transitionSchema)) command: Transition,
+  ) {
+    return this.rewards.transition(command);
+  }
 
   @GrpcMethod('LoyaltyService', 'GetBalance')
   getBalance(
@@ -71,7 +91,7 @@ export class LoyaltyController {
   ) {
     return this.loyaltyService.getUserTransactions(
       data.userId,
-      data.limit ?? 20,
+      data.limit || 20,
       data.skip ?? 0,
     );
   }

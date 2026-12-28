@@ -20,6 +20,7 @@ import { Metadata, status } from '@grpc/grpc-js';
 import { lastValueFrom, Observable, timeout } from 'rxjs';
 import { createServer } from 'node:net';
 import { resolve } from 'node:path';
+import { RewardSnapshotService } from 'src/loyalty/reward-snapshot.service';
 import { LoyaltyController } from './loyalty/loyalty.controller';
 import { LoyaltyService } from './loyalty/loyalty.service';
 import { LoyaltyExpirationService } from './loyalty/loyalty-expiration.service';
@@ -35,6 +36,8 @@ type Unary = (
   metadata: Metadata,
 ) => Observable<unknown>;
 interface LoyaltyRpc {
+  prepareReward: Unary;
+  transitionReward: Unary;
   getBalance: Unary;
   getFullProfile: Unary;
   getTransactions: Unary;
@@ -97,6 +100,10 @@ describe('Hybrid application gRPC boundaries on a real loopback transport', () =
     const module = await Test.createTestingModule({
       controllers: [LoyaltyController, AchievementsController],
       providers: [
+        {
+          provide: RewardSnapshotService,
+          useValue: { prepare: read, transition: read },
+        },
         GrpcApiKeyGuard,
         {
           provide: ConfigService,
@@ -154,6 +161,34 @@ describe('Hybrid application gRPC boundaries on a real loopback transport', () =
     client = new ClientGrpcProxy({ ...options, loader: { defaults: true } });
     rpc = client.getService<LoyaltyRpc>('LoyaltyService');
     achievements = client.getService<AchievementRpc>('AchievementsService');
+  });
+  it('round-trips frozen reward and rejects malformed attempt identifiers', async () => {
+    read.mockResolvedValue({
+      snapshotId: userId,
+      reward: 69,
+      state: 'PREPARED',
+    });
+    await expect(
+      call(rpc.prepareReward, {
+        userId,
+        orderId: userId,
+        attemptId: userId,
+        sessionId: userId,
+        cashMinor: '93000',
+        currency: 'UAH',
+        pointsUsed: 600,
+        eventType: 'PREMIERE',
+      }),
+    ).resolves.toMatchObject({ snapshotId: userId, reward: 69 });
+    await expect(
+      call(rpc.transitionReward, {
+        userId,
+        orderId: userId,
+        attemptId: '',
+        snapshotId: userId,
+        action: 'START',
+      }),
+    ).rejects.toMatchObject({ code: status.INVALID_ARGUMENT });
   });
   beforeEach(() => {
     jest.clearAllMocks();
@@ -239,6 +274,13 @@ describe('Hybrid application gRPC boundaries on a real loopback transport', () =
     await expect(
       call(rpc.calculateDiscount, { userId, orderAmount: -1 }),
     ).resolves.toMatchObject({ amountToPay: -1 });
+  });
+  it('bounds RPC filter size and preserves the default transaction page', async () => {
+    await expect(
+      call(rpc.getAdminUsers, { userIds: Array<string>(501).fill(userId) }),
+    ).rejects.toMatchObject({ code: status.INVALID_ARGUMENT });
+    await call(rpc.getTransactions, { userId, limit: 0 });
+    expect(read).toHaveBeenLastCalledWith(userId, 20, 0);
   });
   it.each([{ tierFilter: 'INVALID' }, { userIds: ['invalid'] }])(
     'rejects invalid admin filters %j',

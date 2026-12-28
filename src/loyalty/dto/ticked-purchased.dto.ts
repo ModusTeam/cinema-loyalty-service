@@ -28,6 +28,10 @@ export class TicketPurchasedDto {
   @IsUUID()
   sessionId?: string;
 
+  @IsOptional()
+  @IsUUID()
+  rewardSnapshotId?: string;
+
   @IsNumber()
   @Min(0)
   totalAmount!: number;

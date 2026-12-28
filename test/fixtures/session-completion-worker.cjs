@@ -63,6 +63,12 @@ Module({
     { provide: PrismaService, useValue: prisma },
     { provide: RmqDeliveryService, useValue: deliveries },
     SessionCompletionService,
+    ...(process.env.RMQ_TEST_QUALIFICATION === 'true'
+      ? [
+          require('../../dist/loyalty/points-allocation').SourceAccounting,
+          require('../../dist/loyalty/purchase-reward.service').PurchaseRewardService,
+        ]
+      : []),
   ],
 })(FixtureModule);
 let app;

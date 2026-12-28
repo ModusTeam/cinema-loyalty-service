@@ -9,10 +9,12 @@ const MAX_TRANSACTION_ATTEMPTS = 3;
 export async function withTransactionRetry<T>(
   prisma: PrismaService,
   operation: (tx: Prisma.TransactionClient) => Promise<T>,
+  options?: { timeout: number },
 ): Promise<T> {
   for (let attempt = 1; ; attempt += 1) {
     try {
       return await prisma.$transaction(operation, {
+        ...options,
         isolationLevel: Prisma.TransactionIsolationLevel.ReadCommitted,
       });
     } catch (error: unknown) {

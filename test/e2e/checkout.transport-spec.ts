@@ -344,6 +344,13 @@ describe('Monolith HTTP → loyalty gRPC/RabbitMQ → achievement delivery', () 
         ).rowCount === 1,
       'TicketPurchased committed',
     );
+    const composition = await loyalty.query(
+      'SELECT session_id, ticket_count FROM purchase_composition_facts WHERE order_id = $1 AND user_id = $2',
+      [body, userId],
+    );
+    expect(composition.rows).toEqual([
+      { session_id: sessionId, ticket_count: 1 },
+    ]);
     return body;
   }
 
@@ -820,6 +827,16 @@ describe('Monolith HTTP → loyalty gRPC/RabbitMQ → achievement delivery', () 
       },
     );
     expect(response.ok).toBe(true);
+    await eventually(
+      async () =>
+        (
+          await loyalty.query(
+            'SELECT order_id FROM refund_confirmed_facts WHERE order_id = $1 AND user_id = $2 AND session_id = $3',
+            [paidGoldOrder, userId, sessionId],
+          )
+        ).rowCount === 1,
+      'RefundConfirmed persisted once in Loyalty',
+    );
     const refunded = await monolith.query<{
       status: number;
       ticket_status: number;

@@ -18,6 +18,7 @@ import { createServer } from 'node:net';
 import { randomUUID } from 'node:crypto';
 import { resolve } from 'node:path';
 import { PrismaService } from 'src/prisma/prisma.service';
+import { RewardSnapshotService } from 'src/loyalty/reward-snapshot.service';
 import { LoyaltyController } from 'src/loyalty/loyalty.controller';
 import { LoyaltyService } from 'src/loyalty/loyalty.service';
 import { LoyaltyExpirationService } from 'src/loyalty/loyalty-expiration.service';
@@ -129,6 +130,7 @@ describe('gRPC point commands after a lost committed response', () => {
       controllers: [LoyaltyController],
       providers: [
         PrismaService,
+        RewardSnapshotService,
         LoyaltyService,
         LoyaltyExpirationService,
         LoyaltyCalculatorService,

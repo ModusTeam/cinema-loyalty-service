@@ -101,6 +101,21 @@ describe('T029 GoldCompensation & D8 GOLD status reasons on PostgreSQL', () => {
 
     // Manual GOLD compensation credits points once, replays idempotently, and conflicts on different content.
     const compId = `gold-comp-${randomUUID()}`;
+    await expect(
+      admin.compensateGoldLossGrpc(
+        compId,
+        userId,
+        oldMonthOrderId,
+        'admin-42',
+        170,
+        'Unresolved quota',
+      ),
+    ).rejects.toMatchObject({ error: { code: 9 } });
+    const releasedAt = new Date('2026-02-01T00:00:00Z');
+    await prisma.goldUpgradeReservation.update({
+      where: { userId_orderId: { userId, orderId: oldMonthOrderId } },
+      data: { releasedAt },
+    });
     const first = await admin.compensateGoldLossGrpc(
       compId,
       userId,
@@ -160,6 +175,9 @@ describe('T029 GoldCompensation & D8 GOLD status reasons on PostgreSQL', () => {
       await prisma.goldUpgradeReservation.findUniqueOrThrow({
         where: { userId_orderId: { userId, orderId: oldMonthOrderId } },
       });
-    expect(reservationAfter.releasedAt).toBeNull();
+    expect(reservationAfter.releasedAt).toEqual(releasedAt);
+    expect(
+      await prisma.loyaltyProfile.findUniqueOrThrow({ where: { userId } }),
+    ).toMatchObject({ balance: 370, yearPoints: 5000, lifetimePoints: 5000 });
   });
 });

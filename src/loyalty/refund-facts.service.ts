@@ -1,4 +1,5 @@
-import { Injectable } from '@nestjs/common';
+import { PurchaseRewardService } from './purchase-reward.service';
+import { Injectable, Optional } from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service';
 import { withTransactionRetry } from '../prisma/profile-transaction';
 import { PermanentMessageError } from './consumers/message-failure';
@@ -6,7 +7,10 @@ import { parseRefundConfirmedV1 } from './dto/refund-confirmed.dto';
 
 @Injectable()
 export class RefundFactsService {
-  constructor(private readonly prisma: PrismaService) {}
+  constructor(
+    private readonly prisma: PrismaService,
+    @Optional() private readonly rewards?: PurchaseRewardService,
+  ) {}
 
   async ingest(input: unknown): Promise<void> {
     const fact = parseRefundConfirmedV1(input);
@@ -62,5 +66,6 @@ export class RefundFactsService {
         throw new PermanentMessageError('REFUND_IDEMPOTENCY_CONFLICT');
       }
     });
+    await this.rewards?.reconcile(fact.userId);
   }
 }
