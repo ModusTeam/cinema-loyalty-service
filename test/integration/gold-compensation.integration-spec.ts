@@ -87,6 +87,79 @@ describe('T029 GoldCompensation & D8 GOLD status reasons on PostgreSQL', () => {
     await module.close();
   });
 
+  it.each([50, 80, 160, 170])(
+    'S11 credits a proven loss of %i once without changing qualification',
+    async (points) => {
+      const orderId = randomUUID();
+      const compensationId = randomUUID();
+      await prisma.goldUpgradeReservation.create({
+        data: {
+          userId,
+          orderId,
+          month: '2025-01',
+          releasedAt: new Date('2025-02-01T00:10Z'),
+        },
+      });
+      const apply = () =>
+        admin.compensateGoldLossGrpc(
+          compensationId,
+          userId,
+          orderId,
+          'admin',
+          points,
+          'Technical loss',
+        );
+      await apply();
+      await apply();
+      const proof = await prisma.goldCompensation.findUniqueOrThrow({
+        where: { compensationId },
+      });
+      expect(
+        await prisma.pointsTransaction.findMany({ where: { userId } }),
+      ).toMatchObject([
+        {
+          id: proof.pointsTransactionId,
+          orderId,
+          points,
+          type: 'GOLD_COMPENSATION',
+        },
+      ]);
+      expect(
+        await prisma.loyaltyProfile.findUniqueOrThrow({ where: { userId } }),
+      ).toMatchObject({
+        balance: 200 + points,
+        tier: Tier.GOLD,
+        yearPoints: 5000,
+        yearVisits: 0,
+      });
+    },
+  );
+  it('blocks compensation if another order consumed the restored month', async () => {
+    const orderId = randomUUID();
+    await prisma.goldUpgradeReservation.createMany({
+      data: [
+        {
+          userId,
+          orderId,
+          month: '2025-01',
+          releasedAt: new Date('2025-02-01T00:10Z'),
+        },
+        { userId, orderId: randomUUID(), month: '2025-01' },
+      ],
+    });
+    await expect(
+      admin.compensateGoldLossGrpc(
+        randomUUID(),
+        userId,
+        orderId,
+        'admin',
+        50,
+        'Technical loss',
+      ),
+    ).rejects.toMatchObject({ error: { code: 9 } });
+    expect(await prisma.pointsTransaction.count({ where: { userId } })).toBe(0);
+  });
+
   it('previous-month unresolved GOLD reservation is reported separately and does not block current month; manual compensation is idempotent and leaves quota untouched', async () => {
     const oldMonthOrderId = randomUUID();
     await prisma.goldUpgradeReservation.create({

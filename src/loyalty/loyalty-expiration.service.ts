@@ -116,6 +116,13 @@ export class LoyaltyExpirationService {
             return false;
           }
 
+          const source = await this.sources?.available(tx, candidate.userId);
+          if (
+            source &&
+            (source.expiry?.getTime() !== profile.balanceExpiresAt.getTime() ||
+              source.expiring <= 0)
+          )
+            return false;
           const expiresAtIso = profile.balanceExpiresAt.toISOString();
           const windowKey = `${NOTIFY_DAYS_BEFORE}d`;
           const notificationId =
@@ -134,7 +141,7 @@ export class LoyaltyExpirationService {
                 payload: {
                   notificationId,
                   userId: profile.userId,
-                  points: profile.balance,
+                  points: source?.expiring ?? profile.balance,
                   expiresAt: expiresAtIso,
                   window: windowKey,
                 },

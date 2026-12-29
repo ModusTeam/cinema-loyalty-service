@@ -145,11 +145,42 @@ export class RewardSnapshotService {
         );
       const normal = calculate(promoBps);
       let birthdayExtra = 0;
+      let birthdayGift = false;
       if (birthdayDay) {
+        // A corrected birth date cannot open another budget in the same year.
+        const year = birthdayDay.slice(0, 4);
         const used = await tx.rewardSnapshot.aggregate({
-          where: { userId, birthdayDay, releasedAt: null },
+          where: {
+            userId,
+            birthdayDay: { startsWith: year },
+            releasedAt: null,
+          },
           _sum: { birthdayExtra: true },
+          _count: { _all: true },
         });
+        if (cashMinor >= 15000n) {
+          const reserved =
+            used._count._all &&
+            (await tx.rewardSnapshot.findFirst({
+              where: {
+                userId,
+                birthdayDay: { startsWith: year },
+                birthdayGift: true,
+                releasedAt: null,
+              },
+              select: { snapshotId: true },
+            }));
+          birthdayGift =
+            !reserved &&
+            !(await tx.userBonusGrant.findFirst({
+              where: {
+                userId,
+                grantYear: Number(year),
+                type: { in: ['BIRTHDAY', 'BIRTHDAY_GIFT'] },
+              },
+              select: { id: true },
+            }));
+        }
         birthdayExtra = Math.min(
           100 - (used._sum.birthdayExtra ?? 0),
           calculate(20000) - normal,
@@ -166,6 +197,7 @@ export class RewardSnapshotService {
             promoBps,
             birthdayEligible: !!birthdayDay,
             birthdayDay,
+            birthdayGift,
             birthdayExtra,
             customerRevision: facts.appliedRevision,
             reward: normal + birthdayExtra,

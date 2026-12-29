@@ -233,6 +233,8 @@ enum AchievementCategory {
   SPECIAL
   STREAK
   SECRET
+  VIP
+  BULK
 }
 
 model AchievementDispatchIntent {
@@ -553,6 +555,7 @@ model RewardSnapshot {
   birthdayEligible Boolean @map("birthday_eligible")
   birthdayDay String? @map("birthday_day") @db.VarChar(10)
   birthdayExtra Int @map("birthday_extra")
+  birthdayGift Boolean @default(false) @map("birthday_gift")
   customerRevision Int @map("customer_revision")
   reward Int
   fixedAt DateTime @map("fixed_at") @db.Timestamptz(3)

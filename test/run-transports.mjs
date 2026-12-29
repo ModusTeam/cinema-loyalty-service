@@ -1,6 +1,6 @@
 import { spawnSync } from 'node:child_process';
 import { resolve } from 'node:path';
-import { mkdirSync, writeFileSync, rmSync } from 'node:fs';
+import { readFileSync, mkdirSync, writeFileSync, rmSync } from 'node:fs';
 import { Pool } from 'pg';
 
 const project = `loyalty-e2e-${process.pid}`;
@@ -47,7 +47,11 @@ function endpoint(service, port) {
 }
 run(process.execPath, ['run', 'test:contracts']);
 mkdirSync('.tmp', { recursive: true });
-for (const name of ['transports-results.json', 'transports-logs.txt']) {
+for (const name of [
+  'transports-results.json',
+  'transports-logs.txt',
+  'expiry-transport.json',
+]) {
   rmSync(resolve('.tmp', name), { force: true });
 }
 const versions = {
@@ -62,6 +66,16 @@ try {
   const config = JSON.parse(
     capture('docker', [...compose, 'config', '--format', 'json']),
   );
+  const smtp = config.services['monolith-api'].environment;
+  const sink = config.services.mailpit;
+  if (
+    smtp.SmtpSettings__Host !== 'mailpit' ||
+    String(smtp.SmtpSettings__Port) !== '1025' ||
+    sink.command ||
+    sink.entrypoint ||
+    Object.keys(sink.environment ?? {}).length
+  )
+    throw new Error('S14 requires local Mailpit without forwarding');
   for (const [name, service] of Object.entries(config.services)) {
     if (service.profiles?.includes('manual-seed')) continue;
     if (service.volumes?.length)
@@ -85,6 +99,7 @@ try {
     'cinema-rabbitmq',
     'loyalty-db',
     'loyalty-redis',
+    'mailpit',
   ]);
   run('docker', [...compose, 'run', '--rm', '--no-deps', 'monolith-migrate']);
   const databaseUrl = `postgresql://postgres:postgres@${endpoint('loyalty-db', 5432)}/cinema_loyalty_db`;
@@ -94,6 +109,7 @@ try {
     E2E_LOYALTY_DATABASE_URL: databaseUrl,
     E2E_MONOLITH_DATABASE_URL: `postgresql://postgres:postgres_password@${endpoint('cinema-db', 5432)}/cinema_local_db`,
     E2E_MONOLITH_REDIS_PORT: endpoint('cinema-redis', 6379).split(':')[1],
+    E2E_MAILPIT_URL: `http://${endpoint('mailpit', 8025)}`,
     E2E_RABBIT_URL: `amqp://guest:guest@${endpoint('cinema-rabbitmq', 5672)}`,
     E2E_RABBIT_HTTP: `http://${endpoint('cinema-rabbitmq', 15672)}`,
     E2E_COMPOSE_ARGS: JSON.stringify(compose),
@@ -133,6 +149,14 @@ try {
     testEnv,
   );
   // Exercise the production image's configured user against live dependencies.
+  const checkout = JSON.parse(
+    readFileSync(
+      env.E2E_CHECKOUT_EVIDENCE_FILE ?? '.tmp/checkout-evidence.json',
+      'utf8',
+    ),
+  );
+  const reminders = checkout.filter((item) => item.mailpitId);
+  if (reminders.length !== 1) throw new Error('Expected one Mailpit delivery');
   const identity = capture('docker', [
     ...compose,
     'exec',
@@ -163,6 +187,10 @@ try {
   writeFileSync(
     '.tmp/runtime-evidence.json',
     JSON.stringify({ identity: JSON.parse(identity), shutdown }, null, 2),
+  );
+  writeFileSync(
+    '.tmp/expiry-transport.json',
+    JSON.stringify({ ...reminders[0], externalSends: 0 }, null, 2),
   );
 } catch (error) {
   console.error(error instanceof Error ? error.message : error);

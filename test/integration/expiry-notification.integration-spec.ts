@@ -11,6 +11,10 @@ import { ConfigService } from '@nestjs/config';
 import { EventEmitter2 } from 'eventemitter2';
 import { randomUUID } from 'node:crypto';
 import { PrismaService } from 'src/prisma/prisma.service';
+import {
+  issuePointsSource,
+  SourceAccounting,
+} from 'src/loyalty/points-allocation';
 import { LoyaltyExpirationService } from 'src/loyalty/loyalty-expiration.service';
 import { OutboxPublisherService } from 'src/loyalty/outbox-publisher.service';
 import {
@@ -62,6 +66,48 @@ describe('T016 ExpiryDeliveryRetry outbox on PostgreSQL', () => {
     await module.close();
   });
 
+  it('S14 stages only the amount at the next deadline for six independent sources', async () => {
+    const userId = randomUUID();
+    const issuedAt = new Date();
+    const deadline = (days: number) =>
+      new Date(issuedAt.getTime() + days * 86400000);
+    await prisma.loyaltyProfile.create({
+      data: { userId, balance: 300, balanceExpiresAt: deadline(1) },
+    });
+    await prisma.$transaction(async (tx) => {
+      for (const [days, amount] of [
+        [1, 40],
+        [3, 35],
+        [7, 50],
+        [14, 25],
+        [30, 70],
+        [90, 80],
+      ]) {
+        const sourceId = randomUUID();
+        await issuePointsSource(tx, {
+          userId,
+          sourceId,
+          sourceRef: sourceId,
+          amount,
+          issuedAt,
+          originalExpiresAt: deadline(days),
+        });
+      }
+    });
+    const worker = new LoyaltyExpirationService(prisma, new SourceAccounting());
+    await Promise.all([
+      worker.notifyExpiringUsers(),
+      worker.notifyExpiringUsers(),
+    ]);
+    const rows = await prisma.outboxEvent.findMany({
+      where: { aggregateId: userId },
+    });
+    expect(rows).toHaveLength(1);
+    expect(rows[0].payload).toMatchObject({
+      points: 40,
+      expiresAt: deadline(1).toISOString(),
+    });
+  });
   it('stages deterministic notificationId once across concurrent replicas, creates new ID for new deadline, and retries after broker outage', async () => {
     const userId = randomUUID();
     const firstDeadline = new Date(Date.now() + 10 * 24 * 60 * 60 * 1000);

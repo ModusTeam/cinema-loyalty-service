@@ -37,6 +37,9 @@ services:
     image: redis:7-alpine
     ports: ['127.0.0.1::6379']
     command: ['redis-server', '--requirepass', 'redis_password']
+  mailpit:
+    image: axllent/mailpit:v1.27.8@sha256:6abc8e633df15eaf785cfcf38bae48e66f64beecdc03121e249d0f9ec15f0707
+    ports: ['127.0.0.1::8025']
   monolith-api:
     image: loyalty-monolith-e2e:local
     build:
@@ -68,8 +71,12 @@ services:
       Gemini__BaseUrl: http://127.0.0.1:9
       TmdbSettings__BaseUrl: http://127.0.0.1:9
       TmdbSettings__ImageBaseUrl: http://127.0.0.1:9
-      SmtpSettings__Host: 127.0.0.1
-      SmtpSettings__Port: '9'
+      SmtpSettings__SessionsUrl: 'https://cinema.demo.example/sessions'
+      SmtpSettings__Host: mailpit
+      SmtpSettings__Port: '1025'
+      SmtpSettings__SenderEmail: cinema@demo.example
+      SmtpSettings__Username: ''
+      SmtpSettings__Password: ''
   monolith-migrate:
     image: loyalty-monolith-e2e:local
     entrypoint: ['dotnet', '/updater/Cinema.DbUpdater.dll']

@@ -21,6 +21,7 @@ export interface GetFullProfileResponse {
   yearVisits: number;
   tierExpiresAt: string;
   balanceExpiresAt: string;
+  expiringPoints?: number;
   isBirthdayWeek: boolean;
   goldUpgradeAvailable: boolean;
   goldUpgradeStatusReason: string;

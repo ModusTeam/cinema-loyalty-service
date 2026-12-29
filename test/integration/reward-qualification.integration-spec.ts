@@ -1,3 +1,4 @@
+import { seedDemoAchievements } from 'src/tools/demo-achievements';
 import { CustomerFactsService } from 'src/loyalty/customer-facts.service';
 import { RefundFactsService } from 'src/loyalty/refund-facts.service';
 import { AdminLoyaltyService } from 'src/loyalty/admin-loyalty.service';
@@ -626,6 +627,9 @@ it('T021: counts zero-cash VIP with GOLD+points, ignores Premium as VIP, keeps V
     where: { userId, isUnlocked: true },
     include: { achievement: true },
   });
+  expect(
+    cosmetic.find((row) => row.achievement.code === 'VIP_1')?.unlockedAt,
+  ).toEqual(new Date('2025-02-27T22:00:00Z'));
   expect(cosmetic.map((u) => u.achievement.code).sort()).toEqual([
     'BULK_1',
     'VIP_1',
@@ -693,4 +697,142 @@ it('T022: late BullMQ achievement job is ignored after refund, available points 
     where: { userId_orderId: { userId, orderId: goldOrderId } },
   });
   expect(goldRow.releasedAt).toBeNull();
+});
+
+it('S12 reconciles every threshold from qualifying sessions and individual purchases', async () => {
+  await seedDemoAchievements(db);
+  const reconcile = () => app.get(PurchaseRewardService).reconcile(userId);
+  const progress = async () =>
+    db.userAchievement.findMany({
+      where: { userId },
+      include: { achievement: true },
+    });
+  await reconcile();
+  const initial = await progress();
+  expect(initial).toHaveLength(12);
+  expect(
+    initial.every((r) => r.current === 0 && !r.isUnlocked && !r.unlockedAt),
+  ).toBe(true);
+  for (let i = 1; i <= 50; i++) {
+    sessionId = randomUUID();
+    const order = await purchase(4, 1, 0, 100);
+    await send(order);
+    const instant = new Date(Date.UTC(2025, 2, i, 12));
+    await completion(instant.toISOString().replace('Z', '000Z'))();
+    if ([1, 3, 5, 7, 10, 11, 12, 23, 24, 50].includes(i)) {
+      const rows = await progress();
+      for (const row of rows) {
+        expect(row.current).toBe(Math.min(i, row.target));
+        expect(row.isUnlocked).toBe(i >= row.target);
+        expect(row.unlockedAt).toEqual(
+          i >= row.target ? new Date(Date.UTC(2025, 2, row.target, 12)) : null,
+        );
+      }
+    }
+  }
+  await reconcile();
+  const prizes = await db.pointsTransaction.findMany({
+    where: { userId, type: 'EARN_ACHIEVEMENT' },
+    orderBy: { points: 'asc' },
+  });
+  expect(prizes.map((p) => p.points)).toEqual([25, 50]);
+}, 120000);
+it.each([
+  [4000, 120, 177],
+  [550, 16, 65],
+])(
+  'S13 grants exactly one birthday gift after completion with prior cash %i',
+  async (prior, before, giftBalance) => {
+    const snapshots = app.get(RewardSnapshotService);
+    await db.customerFactsProjection.update({
+      where: { userId },
+      data: {
+        dateOfBirth: new Date('2000-03-29T00:00Z'),
+        dobFirstSetAtUtc: registeredAtUtc,
+      },
+    });
+    await send(await purchase(2, 0, 0, prior));
+    await completion()();
+    expect((await profile()).balance).toBe(before);
+    const today = new Date('2025-03-29T10:00:00Z');
+    snapshots.now = () => Promise.resolve(today);
+    try {
+      const buy = async () => {
+        sessionId = randomUUID();
+        const paid = await purchase(
+          1,
+          0,
+          0,
+          400,
+          EventType.STANDARD,
+          randomUUID(),
+          false,
+          today,
+        );
+        await send(paid);
+        expect(await db.userBonusGrant.count({ where: { userId } })).toBe(0);
+        await completion('2025-03-29T12:00:00.000000Z')();
+        await send(paid);
+        return paid;
+      };
+      sessionId = randomUUID();
+      const cancelled = await purchase(
+        1,
+        0,
+        0,
+        400,
+        EventType.STANDARD,
+        randomUUID(),
+        false,
+        today,
+      );
+      await send(cancelled);
+      await refund(cancelled, '2025-03-29T10:05:00Z')();
+      const released = await db.rewardSnapshot.findUniqueOrThrow({
+        where: { snapshotId: cancelled.rewardSnapshotId },
+      });
+      expect(released.birthdayGift).toBe(true);
+      expect(released.releasedAt).not.toBeNull();
+      const first = await buy();
+      expect((await profile()).balance).toBe(giftBalance);
+      const gift = await db.pointsTransaction.findMany({
+        where: { userId, type: 'EARN_BIRTHDAY' },
+      });
+      expect(gift).toMatchObject([{ points: 25, orderId: first.orderId }]);
+      sessionId = randomUUID();
+      const second = await purchase(
+        1,
+        0,
+        0,
+        400,
+        EventType.STANDARD,
+        randomUUID(),
+        false,
+        today,
+      );
+      await send(second);
+      await completion('2025-03-29T14:00:00.000000Z')();
+      expect((await profile()).balance).toBe(
+        giftBalance + (prior === 550 ? 24 : 32),
+      );
+      await refund(first, '2025-03-30T09:00:00Z')();
+      expect((await profile()).balance).toBe(
+        before + (prior === 550 ? 24 : 32),
+      );
+      expect(await db.userBonusGrant.count({ where: { userId } })).toBe(1);
+    } finally {
+      snapshots.now = () => Promise.resolve(time);
+    }
+  },
+  30000,
+);
+
+it('S13 does not grant a legacy calendar bonus on a target-economy profile', async () => {
+  const service = app.get(LoyaltyService);
+  await service.processUserDateOfBirthSet({
+    userId,
+    dateOfBirth: '2000-' + new Date().toISOString().slice(5, 10),
+  });
+  await service.grantBirthdayBonuses();
+  expect(await db.userBonusGrant.count({ where: { userId } })).toBe(0);
 });

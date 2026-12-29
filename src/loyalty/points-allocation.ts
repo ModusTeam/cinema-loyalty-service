@@ -178,15 +178,23 @@ export async function getPointsAvailability(
 ): Promise<PointsAvailability> {
   const command = availabilitySchema.parse(input);
   const decisionAt = await availabilityDecisionTime(tx, command.userId);
-  return pointsAvailabilityAt(tx, command.userId, decisionAt);
+  const { expiring, ...availability } = await pointsAvailabilityAt(
+    tx,
+    command.userId,
+    decisionAt,
+  );
+  if (BigInt(expiring) > availability.spendable)
+    throw new Error('Expiry exceeds available balance');
+  return availability;
 }
 
 async function pointsAvailabilityAt(
   tx: Prisma.TransactionClient,
   userId: string,
   decisionAt: Date,
-): Promise<PointsAvailability> {
-  const result: PointsAvailability = {
+) {
+  const result: PointsAvailability & { expiring: number } = {
+    expiring: 0,
     decisionAt,
     accountingRemainder: 0n,
     spendable: 0n,
@@ -212,8 +220,15 @@ async function pointsAvailabilityAt(
       if (
         source.effectiveExpiry &&
         (!result.nextExpiry || source.effectiveExpiry < result.nextExpiry)
-      )
+      ) {
         result.nextExpiry = source.effectiveExpiry;
+        result.expiring = 0;
+      }
+      if (
+        source.effectiveExpiry &&
+        source.effectiveExpiry.getTime() === result.nextExpiry?.getTime()
+      )
+        result.expiring += source.available;
     }
     if (sources.length < AVAILABILITY_BATCH_SIZE) return result;
     afterSourceId = sources[sources.length - 1].sourceId;
@@ -824,6 +839,7 @@ async function applyExpiryLedger(
         sourceExpiryEntryId: entry.id,
         userId,
         type: PointsTransactionType.EXPIRE,
+        createdAt: saved.decisionAt,
         points: -entry.amount,
         balanceAfter: entry.balanceAfter,
         description: `Expired ${entry.amount} pts from source ${saved.sourceId} (${entry.bucket})`,
@@ -1472,6 +1488,7 @@ export class SourceAccounting {
     return {
       balance: Number(projection.spendable),
       expiry: projection.nextExpiry,
+      expiring: projection.expiring,
     };
   }
 

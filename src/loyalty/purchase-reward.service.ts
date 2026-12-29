@@ -57,9 +57,21 @@ export class PurchaseRewardService {
         });
         // The view requires the snapshot's revision. Later DOB gaps cannot block refunds.
         if (!customer?.registeredAtUtc || !customer.appliedRevision) return;
+        // Only an unissued birthday gift can become available again on refund.
+        await tx.$executeRaw`
+          UPDATE reward_snapshots s SET released_at=${at}
+          FROM purchase_composition_facts p
+          JOIN refund_confirmed_facts f ON f.order_id=p.order_id AND f.user_id=p.user_id
+            AND f.session_id=p.session_id AND f.purchase_id=p.event_id AND f.paid_amount=p.paid_amount
+          WHERE s.user_id=${userId}::uuid AND s.snapshot_id=p.snapshot_id AND p.user_id=s.user_id
+            AND s.order_id=p.order_id AND s.session_id=p.session_id AND (f.currency IS NULL OR f.currency=s.currency)
+            AND s.birthday_day IS NOT NULL AND s.released_at IS NULL
+            AND NOT EXISTS (SELECT FROM reward_entitlements e WHERE e.order_id=p.order_id)`;
         for (;;) {
           const refunds = await tx.$queryRaw<{ entitlement: string }[]>`
-        SELECT e.entitlement FROM reward_entitlements e JOIN purchase_composition_facts p USING(order_id,user_id)
+        SELECT e.entitlement FROM reward_entitlements e
+        LEFT JOIN points_transactions gift ON gift.id=e.source_id AND gift.type='EARN_BIRTHDAY'
+        JOIN purchase_composition_facts p ON p.order_id=coalesce(e.order_id,gift.order_id) AND p.user_id=e.user_id
         JOIN refund_confirmed_facts f ON f.order_id=p.order_id AND f.user_id=p.user_id AND f.session_id=p.session_id
           AND f.purchase_id=p.event_id AND f.paid_amount=p.paid_amount AND (f.currency IS NULL OR f.currency='UAH')
         WHERE e.user_id=${userId}::uuid AND e.revoked_at IS NULL
@@ -87,6 +99,34 @@ export class PurchaseRewardService {
             );
           if (orders.length < 100) break;
         }
+        const gifts = await tx.$queryRaw<{ orderId: string; year: number }[]>`
+          SELECT q.order_id AS "orderId",left(s.birthday_day,4)::int AS year
+          FROM qualifying_purchases q JOIN purchase_composition_facts p USING(user_id,order_id,session_id)
+          JOIN reward_snapshots s ON s.snapshot_id=p.snapshot_id
+          WHERE q.user_id=${userId}::uuid AND s.birthday_gift
+          AND NOT EXISTS (SELECT FROM user_bonus_grants b WHERE b.user_id=q.user_id
+            AND b.grant_year=left(s.birthday_day,4)::int AND b.type IN ('BIRTHDAY','BIRTHDAY_GIFT'))
+          ORDER BY year`;
+        for (const gift of gifts) {
+          const pointsTransactionId = await this.grant(
+            tx,
+            userId,
+            'BIRTHDAY:' + gift.year,
+            25,
+            at,
+            gift.orderId,
+          );
+          await tx.userBonusGrant.create({
+            data: {
+              userId,
+              type: 'BIRTHDAY_GIFT',
+              grantYear: gift.year,
+              points: 25,
+              pointsTransactionId,
+              grantedAt: at,
+            },
+          });
+        }
         const progress = await this.refresh(tx, userId, at);
         for (const milestone of milestones) {
           if (progress.visits < milestone.target) {
@@ -100,7 +140,7 @@ export class PurchaseRewardService {
             await this.grant(tx, userId, milestone.code, milestone.points, at);
           else await this.sources.reinstate(tx, userId, milestone.code, at);
         }
-        await this.achievements(tx, userId, progress, at);
+        await this.achievements(tx, userId, progress);
       },
       this.sources.transactionOptions,
     );
@@ -114,6 +154,7 @@ export class PurchaseRewardService {
     at: Date,
     orderId?: string,
   ) {
+    const birthday = key.startsWith('BIRTHDAY:');
     let sourceId: string | null = null;
     if (amount > 0) {
       const profile = await tx.loyaltyProfile.update({
@@ -129,9 +170,11 @@ export class PurchaseRewardService {
           orderId,
           points: amount,
           balanceAfter: profile.balance,
-          type: orderId
-            ? PointsTransactionType.EARN_TICKET
-            : PointsTransactionType.EARN_ACHIEVEMENT,
+          type: birthday
+            ? PointsTransactionType.EARN_BIRTHDAY
+            : orderId
+              ? PointsTransactionType.EARN_TICKET
+              : PointsTransactionType.EARN_ACHIEVEMENT,
           description: key,
           createdAt: at,
         },
@@ -140,7 +183,8 @@ export class PurchaseRewardService {
       sourceId = credit.id;
     }
     await tx.$executeRaw`INSERT INTO reward_entitlements(user_id,entitlement,order_id,source_id,amount)
- VALUES (${userId}::uuid,${key},${orderId ?? null}::uuid,${sourceId}::uuid,${amount})`;
+ VALUES (${userId}::uuid,${key},${birthday ? null : (orderId ?? null)}::uuid,${sourceId}::uuid,${amount})`;
+    return sourceId;
   }
 
   async refreshProfile(userId: string) {
@@ -190,12 +234,7 @@ export class PurchaseRewardService {
     return { ...stats, tierExpiresAt };
   }
 
-  private async achievements(
-    tx: Tx,
-    userId: string,
-    stats: Progress,
-    at: Date,
-  ) {
+  private async achievements(tx: Tx, userId: string, stats: Progress) {
     const catalog = await tx.achievement.findMany({
       where: {
         isActive: true,
@@ -218,6 +257,24 @@ export class PurchaseRewardService {
       },
       select: { id: true, code: true },
     });
+    if (!catalog.length) return;
+    // Delivery may be late or out of order. Recompute threshold dates from surviving purchases.
+    const dates = await tx.$queryRaw<{ metric: string; ranked: Date[] }[]>`
+      WITH completed AS (
+        SELECT q.session_id,q.order_id,q.vip_ticket_count,q.ticket_count,s.completed_at_utc::timestamptz AS ended
+        FROM qualifying_purchases q JOIN session_completion_facts s USING(session_id)
+        WHERE q.user_id=${userId}::uuid AND s.revision=1
+      ), events AS (
+        SELECT DISTINCT 'VISITS' AS metric,session_id AS id,ended FROM completed
+        UNION ALL SELECT DISTINCT 'VIP',session_id,ended FROM completed WHERE vip_ticket_count>0
+        UNION ALL SELECT 'BULK',order_id,ended FROM completed WHERE ticket_count>=4
+      )
+      SELECT metric,(array_agg(ended ORDER BY ended,id))[1:50] AS ranked FROM events GROUP BY metric`;
+    const timeline = new Map(dates.map((row) => [row.metric, row.ranked]));
+    const stored = await tx.userAchievement.findMany({
+      where: { userId, achievementId: { in: catalog.map((item) => item.id) } },
+    });
+    const previous = new Map(stored.map((row) => [row.achievementId, row]));
     for (const item of catalog) {
       const [metric, count] = item.code.split('_');
       const target = Number(count);
@@ -230,22 +287,28 @@ export class PurchaseRewardService {
             : stats.visits,
       );
       const isUnlocked = current >= target;
-      const data = { current, target, isUnlocked };
+      const unlockedAt = timeline.get(metric)?.[target - 1] ?? null;
+      if (isUnlocked !== Boolean(unlockedAt))
+        throw new Error('Achievement chronology mismatch');
+      const prior = previous.get(item.id);
+      if (
+        prior &&
+        prior.current === current &&
+        prior.target === target &&
+        prior.isUnlocked === isUnlocked &&
+        prior.unlockedAt?.getTime() === unlockedAt?.getTime()
+      )
+        continue;
+      const data = { current, target, isUnlocked, unlockedAt };
       await tx.userAchievement.upsert({
         where: { userId_achievementId: { userId, achievementId: item.id } },
         create: {
           userId,
           achievementId: item.id,
           ...data,
-          unlockedAt: isUnlocked ? at : null,
         },
-        update: { ...data, ...(!isUnlocked ? { unlockedAt: null } : {}) },
+        update: data,
       });
-      if (isUnlocked)
-        await tx.userAchievement.updateMany({
-          where: { userId, achievementId: item.id, unlockedAt: null },
-          data: { unlockedAt: at },
-        });
     }
   }
 }

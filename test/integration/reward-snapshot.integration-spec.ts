@@ -159,6 +159,9 @@ it('reserves only the remaining birthday budget, including the Kyiv leap-day ann
   const b = { ...a, orderId: randomUUID(), attemptId: randomUUID() };
   const results = await Promise.all([service.prepare(a), service.prepare(b)]);
   expect(results.map((r) => r.birthdayExtra).sort()).toEqual([20, 80]);
+  expect(
+    await db.rewardSnapshot.count({ where: { userId, birthdayGift: true } }),
+  ).toBe(1);
   time = new Date('2027-02-28T22:02:00Z');
   const started = await service.transition({
     ...a,
@@ -168,3 +171,70 @@ it('reserves only the remaining birthday budget, including the Kyiv leap-day ann
   expect(started.birthdayExtra).toBe(results[0].birthdayExtra);
   expect(started.state).toBe('STARTED');
 });
+
+it.each([
+  ['GOLD', '40000', 'PREMIERE', 40, 10, true],
+  ['SILVER', '12000', 'STANDARD', 9, 5, false],
+  ['BRONZE', '15000', 'STANDARD', 9, 5, true],
+  ['BRONZE', '14999', 'STANDARD', 8, 4, false],
+] as const)(
+  'S13 %s, %s minor units: reserve separately from the multiplier',
+  async (tier, cashMinor, eventType, reward, birthdayExtra, gift) => {
+    const { userId } = request;
+    const cutoff = new Date('2026-02-25T22:00Z');
+    const sessionId = randomUUID();
+    await db.loyaltyProfile.update({ where: { userId }, data: { tier } });
+    await db.customerFactsProjection.update({
+      where: { userId },
+      data: {
+        dateOfBirth: new Date('2000-03-28Z'),
+        registeredAtUtc: cutoff,
+        dobFirstSetAtUtc: cutoff,
+      },
+    });
+    await db.purchaseCompositionFact.create({
+      data: {
+        userId,
+        sessionId,
+        eventId: randomUUID(),
+        orderId: randomUUID(),
+        schemaVersion: 2,
+        ticketCount: 1,
+        vipTicketCount: 0,
+        purchasedAt: new Date('2026-03-05Z'),
+        paidAmount: 100,
+      },
+    });
+    await db.sessionCompletionFact.create({
+      data: {
+        sessionId,
+        eventId: randomUUID(),
+        revision: 1,
+        schemaVersion: 1,
+        completedAtUtc: '2026-03-06T10:00:00.000000Z',
+      },
+    });
+    const prepare = () =>
+      service.prepare({
+        ...request,
+        attemptId: randomUUID(),
+        orderId: randomUUID(),
+        cashMinor,
+        eventType,
+        pointsUsed: 0,
+      });
+    const result = await prepare();
+    expect(result).toMatchObject({ reward, birthdayExtra });
+    const row = await db.rewardSnapshot.findUniqueOrThrow({
+      where: { snapshotId: result.snapshotId },
+    });
+    expect(row.birthdayGift).toBe(gift);
+    await service.transition({ ...row, action: 'RELEASE' });
+    expect((await prepare()).birthdayExtra).toBe(birthdayExtra);
+    expect(
+      await db.rewardSnapshot.count({
+        where: { userId, releasedAt: null, birthdayGift: true },
+      }),
+    ).toBe(gift ? 1 : 0);
+  },
+);

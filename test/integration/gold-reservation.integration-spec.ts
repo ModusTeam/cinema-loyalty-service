@@ -3,6 +3,7 @@ import {
   beforeAll,
   beforeEach,
   describe,
+  jest,
   expect,
   it,
 } from '@jest/globals';
@@ -52,6 +53,66 @@ describe('GOLD monthly quota reservation isolation (D8 / T011)', () => {
     if (prisma) await prisma.$disconnect();
     if (module) await module.close();
   });
+
+  it.each([true, false])(
+    'GOLD-17 preserves February when January succeeds=%s',
+    async (success) => {
+      const userId = randomUUID(),
+        january = randomUUID(),
+        february = randomUUID();
+      await prisma.loyaltyProfile.create({ data: { userId, tier: Tier.GOLD } });
+      jest.useFakeTimers({
+        doNotFake: [
+          'nextTick',
+          'setImmediate',
+          'setTimeout',
+          'setInterval',
+          'queueMicrotask',
+          'performance',
+        ],
+      });
+      try {
+        jest.setSystemTime(new Date('2026-01-31T23:58:00Z'));
+        expect((await loyalty.useGoldUpgrade(userId, january)).success).toBe(
+          true,
+        );
+        jest.setSystemTime(new Date('2026-02-01T00:05:00Z'));
+        expect(
+          (await loyalty.getFullProfile(userId)).goldUpgradeAvailable,
+        ).toBe(true);
+        expect((await loyalty.useGoldUpgrade(userId, february)).success).toBe(
+          true,
+        );
+        jest.setSystemTime(new Date('2026-02-01T00:10:00Z'));
+        if (success)
+          expect((await loyalty.useGoldUpgrade(userId, january)).success).toBe(
+            true,
+          );
+        else
+          expect(
+            (await loyalty.rollbackGoldUpgrade(userId, january)).success,
+          ).toBe(true);
+        const reservations = await prisma.goldUpgradeReservation.findMany({
+          where: { userId },
+          orderBy: { month: 'asc' },
+        });
+        expect(reservations).toMatchObject([
+          {
+            month: '2026-01',
+            orderId: january,
+            releasedAt: success ? null : expect.any(Date),
+          },
+          { month: '2026-02', orderId: february, releasedAt: null },
+        ]);
+        expect(
+          (await loyalty.getFullProfile(userId)).goldUpgradeAvailable,
+        ).toBe(false);
+      } finally {
+        jest.useRealTimers();
+      }
+    },
+    30000,
+  );
 
   it('isolates previous UTC month reservations from the new month and protects current month from old rollbacks', async () => {
     const userId = randomUUID();

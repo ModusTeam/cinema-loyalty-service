@@ -2,6 +2,14 @@ import { afterAll, beforeAll, describe, expect, it } from '@jest/globals';
 import { createHmac, randomUUID } from 'node:crypto';
 import { writeFileSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
+import { ConfigService } from '@nestjs/config';
+import { PrismaService } from 'src/prisma/prisma.service';
+import { LoyaltyExpirationService } from 'src/loyalty/loyalty-expiration.service';
+import {
+  SourceAccounting,
+  issuePointsSource,
+} from 'src/loyalty/points-allocation';
+import { z } from 'zod';
 import { Pool } from 'pg';
 import Redis from 'ioredis';
 import { connect } from 'amqplib';
@@ -315,6 +323,109 @@ describe('Monolith HTTP → loyalty gRPC/RabbitMQ → achievement delivery', () 
     });
     expect(legacy.status).toBe(200);
     expect(await legacy.json()).toMatchObject({ balance: 160, success: true });
+  });
+
+  it('S14 routes one next-deadline reminder from Loyalty through RabbitMQ to Mailpit', async () => {
+    const recipient = randomUUID();
+    const email = recipient + '@demo.example';
+    const mailbox = required('E2E_MAILPIT_URL') + '/api/v1';
+    await monolith.query(
+      `INSERT INTO "AspNetUsers" (id,email,user_name,first_name,last_name,email_confirmed,phone_number_confirmed,two_factor_enabled,lockout_enabled,access_failed_count)
+      VALUES ($1,$2,$2,'Local','Test',true,false,false,false,0)`,
+      [recipient, email],
+    );
+    const db = new PrismaService(
+      new ConfigService({ DATABASE_URL: required('E2E_LOYALTY_DATABASE_URL') }),
+    );
+    try {
+      const now = Date.now();
+      const expiry = (days: number) => new Date(now + days * 86400000);
+      await db.loyaltyProfile.create({
+        data: {
+          userId: recipient,
+          balance: 300,
+          tier: 'SILVER',
+          balanceExpiresAt: expiry(1),
+        },
+      });
+      await db.$transaction(async (tx) => {
+        for (const [days, amount] of [
+          [1, 40],
+          [3, 35],
+          [7, 50],
+          [14, 25],
+          [30, 70],
+          [90, 80],
+        ]) {
+          const sourceId = randomUUID();
+          await issuePointsSource(tx, {
+            userId: recipient,
+            sourceId,
+            sourceRef: sourceId,
+            amount,
+            issuedAt: new Date(now),
+            originalExpiresAt: expiry(days),
+          });
+        }
+      });
+      const worker = new LoyaltyExpirationService(db, new SourceAccounting());
+      await worker.notifyExpiringUsers();
+      await worker.notifyExpiringUsers();
+      const events = await db.outboxEvent.findMany({
+        where: { aggregateId: recipient, type: 'loyalty.points_expiring' },
+      });
+      expect(events).toHaveLength(1);
+      const inbox = z.object({
+        messages: z.array(
+          z.object({
+            ID: z.string(),
+            To: z.array(z.object({ Address: z.string() })),
+          }),
+        ),
+      });
+      await eventually(
+        async () => {
+          const list = inbox.parse(
+            await (await fetch(mailbox + '/messages')).json(),
+          );
+          const letters = list.messages.filter((m) =>
+            m.To.some((t) => t.Address === email),
+          );
+          if (!letters.length) return false;
+          expect(letters).toHaveLength(1);
+          const letter = z
+            .object({ Text: z.string() })
+            .parse(
+              await (await fetch(mailbox + '/message/' + letters[0].ID)).json(),
+            );
+          expect(letter.Text).toContain('40 бонусних балів');
+          expect(letter.Text).toContain('Local');
+          expect(letter.Text).toContain('https://cinema.demo.example/sessions');
+          expect(letter.Text).toContain('Баланс: 300');
+          const deliveries = await monolith.query<{
+            delivered_at_utc: Date | null;
+          }>(
+            'SELECT delivered_at_utc FROM notification_deliveries WHERE user_id=$1 AND notification_id=$2',
+            [recipient, events[0].id],
+          );
+          if (!deliveries.rows[0]?.delivered_at_utc) return false;
+          expect(deliveries.rows).toHaveLength(1);
+          evidence.push({
+            balance: 300,
+            intents: events.length,
+            delivered: deliveries.rows.length,
+            notificationId: events[0].id,
+            mailpitId: letters[0].ID,
+            points: 40,
+          });
+          return true;
+        },
+        'S14 local Mailpit message',
+        45000,
+      );
+    } finally {
+      await db.$disconnect();
+    }
   });
 
   afterAll(async () => {

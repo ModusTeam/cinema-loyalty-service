@@ -10,6 +10,7 @@ import { z } from 'zod';
 import { demoFactsConfig } from '../config/app.config';
 import { AchievementsService } from '../achievements/achievements.service';
 import { ACHIEVEMENTS_QUEUE } from '../achievements/constants/achievements.constants';
+import { seedDemoAchievements } from './demo-achievements';
 import { AchievementMapper } from '../achievements/mappers/achievement.mapper';
 import { PrismaService } from '../prisma/prisma.service';
 import { withTransactionRetry } from '../prisma/profile-transaction';
@@ -196,6 +197,7 @@ async function main() {
   });
   try {
     const db = app.get(PrismaService);
+    await seedDemoAchievements(db);
     const sources = app.get(SourceAccounting);
     const snapshots = app.get(RewardSnapshotService);
     const loyalty = app.get(LoyaltyService);
@@ -399,6 +401,21 @@ async function main() {
           });
           throw error;
         }
+      }
+      // Reproduce expiry runs at the source deadlines. One late sweep would order
+      // multiple overdue credits by local UUID and change intermediate balances.
+      const overdue = await db.pointSource.findMany({
+        where: {
+          userId,
+          remaining: { gt: 0 },
+          originalExpiresAt: { lt: reference },
+        },
+        select: { originalExpiresAt: true },
+        orderBy: { originalExpiresAt: 'asc' },
+        distinct: ['originalExpiresAt'],
+      });
+      for (const { originalExpiresAt } of overdue) {
+        await clock.run(originalExpiresAt, () => rewards.reconcile(userId));
       }
       await clock.run(reference, () => rewards.reconcile(userId));
     }

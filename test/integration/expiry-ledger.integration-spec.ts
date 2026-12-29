@@ -114,7 +114,13 @@ it.each([-1, 0, 1])(
       balanceAfter: offset < 0 ? 100 : 0,
     });
     expect(await prisma.pointsTransaction.count()).toBe(offset < 0 ? 0 : 1);
-    if (offset >= 0) expect(result.entries[0].deadline).toEqual(deadline);
+    if (offset >= 0) {
+      expect(result.entries[0].deadline).toEqual(deadline);
+      const movement = await prisma.pointsTransaction.findUniqueOrThrow({
+        where: { id: result.entries[0].id },
+      });
+      expect(movement.createdAt).toEqual(result.decisionAt);
+    }
   },
 );
 it('persists an integrated zero result and replays before clock or profile validation', async () => {

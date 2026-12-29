@@ -187,6 +187,7 @@ export class LoyaltyService {
           ? qualification.tierExpiresAt
           : profile.tierExpiresAt
         )?.toISOString() ?? '',
+      expiringPoints: source?.expiring ?? 0,
       balanceExpiresAt:
         (source ? source.expiry : profile.balanceExpiresAt)?.toISOString() ??
         '',
@@ -737,7 +738,7 @@ export class LoyaltyService {
             },
           });
 
-          if (!isBirthdayToday) {
+          if (this.rewards || !isBirthdayToday) {
             return { status: 'saved' as const };
           }
 
@@ -763,6 +764,8 @@ export class LoyaltyService {
     onProgress?: (processedTotal: number) => Promise<void>,
   ): Promise<void> {
     const now = new Date();
+    // Target-economy gifts are settled only after a qualifying session completes.
+    if (this.rewards) return;
     const grantYear = getUtcLocalYear(now);
     let cursor: string | undefined;
     let scanned = 0;
