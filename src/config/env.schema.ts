@@ -75,6 +75,7 @@ export const runtimeEnvSchema = replayEnvSchema
     RMQ_RETRY_BASE_MS: integer(50, 60000).default(1000),
     RMQ_RETRY_MAX_MS: integer(50, 300000).default(30000),
     RMQ_DELIVERY_LEASE_MS: integer(10000, 300000).default(30000),
+    LOYALTY_TARGET_ECONOMY: z.enum(['true', 'false']).default('false'),
   })
   .transform((env) => ({
     ...env,

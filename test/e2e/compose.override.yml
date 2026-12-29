@@ -12,7 +12,8 @@ services:
     container_name: ${E2E_PROJECT}-rabbitmq
     ports: !override ['127.0.0.1::5672', '127.0.0.1::15672']
     healthcheck:
-      test: ['CMD', 'rabbitmq-diagnostics', '-q', 'check_running']
+      # Do not let the root health probe create the node cookie before the broker.
+      test: ['CMD-SHELL', 'test -s /var/lib/rabbitmq/.erlang.cookie && rabbitmq-diagnostics -q check_running']
       interval: 2s
       timeout: 5s
       retries: 30
@@ -45,7 +46,8 @@ services:
         monolith: ${MONOLITH_REPO}
     ports: ['127.0.0.1::8080']
     environment: &monolith-env
-      ASPNETCORE_ENVIRONMENT: Production
+      # The decline fixtures use the non-production simulator control API.
+      ASPNETCORE_ENVIRONMENT: Testing
       ASPNETCORE_URLS: http://+:8080
       ConnectionStrings__DefaultConnection: Host=cinema-db;Port=5432;Database=cinema_local_db;Username=postgres;Password=postgres_password
       ConnectionStrings__RedisConnection: cinema-redis:6379,password=redis_password
@@ -60,7 +62,7 @@ services:
       JwtSettings__Audience: loyalty-e2e
       JwtSettings__ExpirationInMinutes: '30'
       SeedIdentity__Enabled: 'false'
-      Payments__AllowMockInProduction: 'true'
+      Payments__Provider: Mock
       TmdbSettings__ApiKey: local-test
       Gemini__ApiKey: local-test
       Gemini__BaseUrl: http://127.0.0.1:9

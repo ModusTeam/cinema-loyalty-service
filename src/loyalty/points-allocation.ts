@@ -118,6 +118,10 @@ async function availabilityDecisionTime(
 ): Promise<Date> {
   await lockProfile(tx, userId);
   await requireReadCommitted(tx);
+  return readDecisionTime(tx);
+}
+
+async function readDecisionTime(tx: Prisma.TransactionClient): Promise<Date> {
   const [clock] = await tx.$queryRaw<
     Array<{ decisionAt: Date }>
   >`SELECT points_decision_time() AS "decisionAt"`;
@@ -992,8 +996,9 @@ export async function debitCheckoutPoints(
       errorMessage: `Minimum deduction is ${minimum} points`,
     };
 
-  const [clock] = await tx.$queryRaw<Array<{ decisionAt: Date }>>`
-    SELECT points_decision_time() AS "decisionAt"`;
+  const clock = {
+    decisionAt: await (sources?.decisionTime(tx) ?? readDecisionTime(tx)),
+  };
   if (sources) await settleAt(tx, command.userId, clock.decisionAt);
   const availability = await pointsAvailabilityAt(
     tx,
@@ -1019,6 +1024,7 @@ export async function debitCheckoutPoints(
     data: {
       userId: command.userId,
       type: PointsTransactionType.BURN_DISCOUNT,
+      createdAt: clock.decisionAt,
       points: -command.amount,
       balanceAfter,
       orderId: command.orderId,
@@ -1106,9 +1112,9 @@ export async function refundCheckoutPoints(
     return reject(ERROR_MESSAGES.REFUND_RECONCILIATION);
   if (redemption.restoration)
     return reject(ERROR_MESSAGES.REFUND_ALREADY_COMPENSATED);
-  const [clock] = await tx.$queryRaw<
-    Array<{ decisionAt: Date }>
-  >`SELECT points_decision_time() AS "decisionAt"`;
+  const clock = {
+    decisionAt: await (sources?.decisionTime(tx) ?? readDecisionTime(tx)),
+  };
   if (sources) await settleAt(tx, command.userId, clock.decisionAt);
   const before = await pointsAvailabilityAt(
     tx,
@@ -1149,6 +1155,7 @@ export async function refundCheckoutPoints(
       userId: command.userId,
       orderId: command.orderId,
       type: PointsTransactionType.REFUND,
+      createdAt: clock.decisionAt,
       points: command.amount,
       balanceAfter: Number(projected),
       description: `Refund for failed order ${command.orderId}`,
@@ -1195,6 +1202,10 @@ export async function refundCheckoutPoints(
 
 // Registered only in the isolated target economy. Legacy profiles have no source provenance.
 export class SourceAccounting {
+  async decisionTime(tx: Prisma.TransactionClient): Promise<Date> {
+    return readDecisionTime(tx);
+  }
+
   // Expiry can write several linked ledger rows per source under the profile lock.
   readonly transactionOptions = { timeout: 30_000 };
 
@@ -1465,7 +1476,9 @@ export class SourceAccounting {
   }
 
   async settle(tx: Prisma.TransactionClient, userId: string) {
-    const decisionAt = await availabilityDecisionTime(tx, userId);
+    await lockProfile(tx, userId);
+    await requireReadCommitted(tx);
+    const decisionAt = await this.decisionTime(tx);
     await settleAt(tx, userId, decisionAt);
     return decisionAt;
   }

@@ -5,6 +5,21 @@ import { LoyaltyCalculatorService } from './loyalty-calculator.service';
 
 describe('S4 Target Economy Reward & Redemption Calculator (T034)', () => {
   const calc = new LoyaltyCalculatorService();
+  it.each([
+    [200, Tier.BRONZE, EventType.STANDARD, 10000, 6],
+    [300, Tier.SILVER, EventType.STANDARD, 10000, 12],
+    [400, Tier.GOLD, EventType.STANDARD, 10000, 20],
+    [300, Tier.BRONZE, EventType.PREMIERE, 10000, 13],
+    [400, Tier.GOLD, EventType.PREMIERE, 10000, 30],
+    [400, Tier.GOLD, EventType.STANDARD, 20000, 40],
+  ] as const)(
+    'S10 %i UAH %s %s with multiplier %i',
+    (cash, tier, event, promo, expected) => {
+      expect(calc.calculateTargetPurchaseReward(cash, tier, event, promo)).toBe(
+        expected,
+      );
+    },
+  );
 
   it('reproduces the S4 control scenario: 930 UAH cash gives 69 pts for GOLD Premiere and 46 pts without promo', () => {
     expect(

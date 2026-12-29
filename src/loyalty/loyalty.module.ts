@@ -31,6 +31,13 @@ import { SessionCompletedConsumer } from './consumers/session-completed.consumer
 import { RewardSnapshotService } from 'src/loyalty/reward-snapshot.service';
 import { RefundFactsService } from './refund-facts.service';
 import { RefundConfirmedConsumer } from './consumers/refund-confirmed.consumer';
+import { SourceAccounting } from './points-allocation';
+import { PurchaseRewardService } from './purchase-reward.service';
+
+const targetEconomyProviders =
+  process.env.LOYALTY_TARGET_ECONOMY === 'true'
+    ? [SourceAccounting, PurchaseRewardService]
+    : [];
 
 @Module({
   imports: [
@@ -80,6 +87,7 @@ import { RefundConfirmedConsumer } from './consumers/refund-confirmed.consumer';
     OutboxPublisherService,
     AdminLoyaltyService,
     RmqDeliveryService,
+    ...targetEconomyProviders,
   ],
   exports: [LoyaltyService, LoyaltyCalculatorService],
 })

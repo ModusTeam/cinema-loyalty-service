@@ -197,13 +197,20 @@ it('pre-expiry restoration does not consume the one-time extension or become spe
 });
 it('later restorations from the same source use the first deadline', async () => {
   await source();
-  const a = await spend(30);
-  const b = await spend(30);
+  const a = await spend(60);
+  const b = await spend(40);
   await at(afterExpiry);
   const first = await restore(restoration(a.redemptionId));
-  await at(new Date('2026-03-15T10:00Z'));
+  expect(first.funding[0]).toMatchObject({
+    amount: 60,
+    expiresAt: new Date('2026-03-31T09:00Z'),
+  });
+  await at(new Date('2026-03-11T10:00Z'));
   const next = await restore(restoration(b.redemptionId));
-  expect(next.funding[0].expiresAt).toEqual(first.funding[0].expiresAt);
+  expect(next.funding[0]).toMatchObject({
+    amount: 40,
+    expiresAt: first.funding[0].expiresAt,
+  });
   expect(await prisma.pointSourceExtension.count()).toBe(1);
 });
 it('credits evidence after extension expiry but never renews or spends that extension', async () => {

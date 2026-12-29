@@ -83,17 +83,21 @@ async function purchase(
   vipTicketCount = 1,
   pointsUsed = 0,
   cash = 200,
+  eventType = EventType.STANDARD,
+  orderId: string = randomUUID(),
+  gold = false,
+  purchasedAt = time,
 ) {
   const request = {
     userId,
     sessionId,
     attemptId: randomUUID(),
-    orderId: randomUUID(),
+    orderId,
     pointsUsed,
-    eventType: EventType.STANDARD,
+    eventType,
     cashMinor: String(cash * 100),
     currency: 'UAH',
-    gold: false,
+    gold,
   };
   const service = app.get(RewardSnapshotService);
   const snapshot = await service.prepare(request);
@@ -115,8 +119,8 @@ async function purchase(
     totalAmount: cash + pointsUsed,
     ticketAmount: cash + pointsUsed,
     foodAmount: 0,
-    eventType: EventType.STANDARD,
-    purchasedAt: time.toISOString(),
+    eventType,
+    purchasedAt: purchasedAt.toISOString(),
     rewardSnapshotId: snapshot.snapshotId,
   };
 }
@@ -149,6 +153,144 @@ it('counts only the cash part of mixed payment after early completion', async ()
   await send(p);
   expect(await profile()).toMatchObject({ balance: 6, lifetimePoints: 6 });
 });
+it.each([
+  [11, 2900, 0, 1],
+  [23, 6500, 1, 2],
+  [8, 3500, 0, 1],
+  [16, 7100, 1, 2],
+])(
+  'S9 qualifies after %i visits and %i UAH',
+  async (visits, total, before, after) => {
+    for (let i = 0; i < visits; i++) {
+      sessionId = randomUUID();
+      const amount = Math.floor(total / visits) + (i < total % visits ? 1 : 0);
+      await send(await purchase(1, 0, 0, amount));
+      await completion()();
+    }
+    expect(await metrics()).toMatchObject([{ visits, earned: before }]);
+    sessionId = randomUUID();
+    await send(await purchase(1, 0, 0, 100));
+    await completion()();
+    expect(await metrics()).toMatchObject([
+      { visits: visits + 1, earned: after },
+    ]);
+  },
+  60000,
+);
+it('S10 reverses 80 after spending 50 and repays only the outstanding debt', async () => {
+  const paid = await purchase(8, 0, 0, 2670);
+  await completion()();
+  await send(paid);
+  expect((await profile()).balance).toBe(80);
+  const debit = await app
+    .get(LoyaltyService)
+    .deductPoints(userId, 50, randomUUID(), randomUUID());
+  expect(debit.success).toBe(true);
+  expect((await profile()).balance).toBe(30);
+  await refund(paid)();
+  expect((await profile()).balance).toBe(0);
+  const debt = await db.pointDebt.findFirstOrThrow({ where: { userId } });
+  expect(debt.amount - debt.settled).toBe(50);
+  for (const [cash, left, balance] of [
+    [670, 30, 0],
+    [1000, 0, 0],
+    [1340, 0, 40],
+  ]) {
+    sessionId = randomUUID();
+    await completion()();
+    const later = await purchase(5, 0, 0, cash);
+    await send(later);
+    await send(later);
+    const row = await db.pointDebt.findUniqueOrThrow({
+      where: { id: debt.id },
+    });
+    expect(row.amount - row.settled).toBe(left);
+    expect((await profile()).balance).toBe(balance);
+  }
+});
+it('S10 keeps administrative reasons private and applies each operation once', async () => {
+  const admin = app.get(AdminLoyaltyService);
+  for (const [reason, amount] of [
+    ['technical', 25],
+    ['gift', 50],
+    ['correction', -5],
+    ['revocation', -50],
+  ] as const) {
+    const key = randomUUID();
+    for (let i = 0; i < 2; i++)
+      await admin.modifyPointsGrpc(
+        userId,
+        'admin',
+        amount,
+        'internal-' + reason,
+        key,
+      );
+  }
+  const result = await app.get(LoyaltyService).getUserTransactions(userId);
+  expect(result.totalCount).toBe(4);
+  expect(JSON.stringify(result)).not.toContain('internal-');
+  expect((await profile()).balance).toBe(20);
+});
+
+it('S9 mixed spends 600 then earns exactly 69 once on a premiere', async () => {
+  const snapshots = app.get(RewardSnapshotService);
+  const service = app.get(LoyaltyService);
+  const current = new Date();
+  const end = current.toISOString().replace('Z', '000Z');
+  snapshots.now = () => Promise.resolve(current);
+  try {
+    for (const amount of [3600, 3600, 3480, 3480]) {
+      sessionId = randomUUID();
+      const paid = await purchase(
+        10,
+        2,
+        0,
+        amount,
+        EventType.STANDARD,
+        randomUUID(),
+        false,
+        current,
+      );
+      await send(paid);
+      await completion(end)();
+    }
+    expect(await profile()).toMatchObject({ balance: 600, tier: 'GOLD' });
+    sessionId = randomUUID();
+    const orderId = randomUUID();
+    expect((await service.useGoldUpgrade(userId, orderId)).success).toBe(true);
+    expect(
+      (await service.deductPoints(userId, 600, orderId, randomUUID())).success,
+    ).toBe(true);
+    expect((await profile()).balance).toBe(0);
+    const paid = await purchase(
+      4,
+      2,
+      600,
+      930,
+      EventType.PREMIERE,
+      orderId,
+      true,
+      current,
+    );
+    await send(paid);
+    expect((await profile()).balance).toBe(0);
+    await completion(end)();
+    await send(paid);
+    expect((await profile()).balance).toBe(69);
+    const page = await service.getUserTransactions(userId);
+    expect(
+      page.transactions.find((t) => t.orderId === orderId && t.points > 0),
+    ).toMatchObject({
+      category: 'EARN_PREMIERE',
+      expiresAt: expect.stringContaining('T'),
+    });
+    expect(
+      await db.$queryRaw`SELECT spending::int,vip,bulk FROM qualifying_visits WHERE user_id=${userId}::uuid AND session_id=${sessionId}::uuid`,
+    ).toEqual([{ spending: 930, vip: true, bulk: 1 }]);
+  } finally {
+    snapshots.now = () => Promise.resolve(time);
+  }
+}, 30000);
 async function metrics() {
   return db.$queryRaw<
     {
@@ -164,6 +306,7 @@ it('uses Kyiv midnight and restores Feb 29 without drift', async () => {
   for (const [instant, period] of [
     ['2025-02-27T21:59:59.999999Z', 2024],
     ['2025-02-27T22:00:00.000000Z', 2025],
+    ['2025-03-28T10:00:00.000000Z', 2025],
     ['2028-02-28T21:59:59.999999Z', 2027],
     ['2028-02-28T22:00:00.000000Z', 2028],
   ]) {
@@ -252,7 +395,41 @@ it('uses the original grant through next personal year only and refreshes before
     snapshots.now = () => Promise.resolve(time);
   }
 });
-function refund(p: Awaited<ReturnType<typeof purchase>>) {
+it.each([
+  [3600, 'SILVER'],
+  [7200, 'GOLD'],
+])(
+  'rechecks previous-year rights after a %i UAH refund',
+  async (cash, tier) => {
+    const paid = await purchase(4, 1, 0, cash);
+    await send(paid);
+    await completion()();
+    const at = new Date('2026-03-28T12:00:00Z');
+    const refresh = () =>
+      db.$transaction((tx) =>
+        app.get(PurchaseRewardService).refresh(tx, userId, at),
+      );
+    await refresh();
+    expect(await profile()).toMatchObject({
+      tier,
+      yearVisits: 0,
+      yearPoints: 0,
+    });
+    await refund(paid, at.toISOString())();
+    await refresh();
+    expect(await metrics()).toEqual([]);
+    expect(await profile()).toMatchObject({
+      tier: 'BRONZE',
+      yearVisits: 0,
+      yearPoints: 0,
+      lifetimePoints: 0,
+    });
+  },
+);
+function refund(
+  p: Awaited<ReturnType<typeof purchase>>,
+  confirmedAtUtc = '2025-03-01T10:00:00.000Z',
+) {
   const fact = {
     schemaVersion: 1,
     eventId: randomUUID(),
@@ -262,7 +439,7 @@ function refund(p: Awaited<ReturnType<typeof purchase>>) {
     sessionId: p.sessionId,
     paidAmount: p.paidAmount,
     currency: 'UAH',
-    confirmedAtUtc: '2025-03-01T10:00:00.000Z',
+    confirmedAtUtc,
     refundOperationId: randomUUID(),
   };
   return () => app.get(RefundFactsService).ingest(fact);

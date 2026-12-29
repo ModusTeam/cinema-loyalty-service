@@ -75,6 +75,37 @@ describe('T023 EqualSortPagination on PostgreSQL', () => {
     await module.close();
   });
 
+  it.each([0, 1, 19, 20, 21, 49, 50, 51, 100, 205])(
+    'S10 pages %i entries without internal descriptions',
+    async (count) => {
+      const userId = randomUUID();
+      await prisma.loyaltyProfile.create({ data: { userId } });
+      const ids = Array.from({ length: count }, () => randomUUID());
+      await prisma.pointsTransaction.createMany({
+        data: ids.map((id, i) => ({
+          id,
+          userId,
+          type: 'ADJUST',
+          points: 1,
+          balanceAfter: i + 1,
+          description: 'internal-only',
+        })),
+      });
+      const actual: string[] = [];
+      for (let offset = 0; offset <= count; offset += 20) {
+        const page = await loyalty.getUserTransactions(userId, 20, offset);
+        expect(page.totalCount).toBe(count);
+        expect(page.transactions).toHaveLength(Math.min(20, count - offset));
+        for (const row of page.transactions) {
+          expect(row.description).not.toContain('internal-only');
+          expect(row.description).toBeTruthy();
+          actual.push(row.id);
+        }
+      }
+      expect(actual.sort()).toEqual(ids.sort());
+    },
+  );
+
   it('paginates 205 transactions with identical createdAt across 100/100/5 without duplicates or gaps', async () => {
     const userId = randomUUID();
     const sameCreatedAt = new Date('2026-12-01T12:00:00.000Z');

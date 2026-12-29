@@ -59,6 +59,26 @@ import {
 
 const BIRTHDAY_BONUS_GRANT_TYPE = 'BIRTHDAY';
 
+const historyLabels = new Map<string, string>([
+  ['EARN_PREMIERE', 'Нарахування за прем’єру'],
+  ['ADMIN_ADDITION', 'Зарахування адміністратором'],
+  ['ADMIN_DEDUCTION', 'Списання адміністратором'],
+  ['EARN_TICKET', 'Нарахування за квитки'],
+  ['EARN_PURCHASE', 'Нарахування за покупку'],
+  ['EARN_FOOD', 'Нарахування за покупки в барі'],
+  ['EARN_BIRTHDAY', 'Подарунок до дня народження'],
+  ['EARN_ACHIEVEMENT', 'Винагорода за досягнення'],
+  ['EARN_PROMO', 'Бонус за акцією'],
+  ['EARN_SPECIAL', 'Спеціальна винагорода'],
+  ['BURN_DISCOUNT', 'Знижка на квитки'],
+  ['BURN_REWARD', 'Обмін балів на винагороду'],
+  ['REFUND', 'Повернення використаних балів'],
+  ['EXPIRE', 'Завершення строку дії балів'],
+  ['REWARD_REVERSAL', 'Скасування нарахування'],
+  ['DEBT_SETTLEMENT', 'Погашення бонусного боргу'],
+  ['GOLD_COMPENSATION', 'Компенсація GOLD'],
+]);
+
 type LoyaltyTransactionClient = Parameters<
   Parameters<PrismaService['$transaction']>[0]
 >[0];
@@ -340,7 +360,10 @@ export class LoyaltyService {
             message: `${ERROR_MESSAGES.PROFILE_NOT_FOUND} ${userId}`,
           });
         }
-        await this.rewards?.refresh(tx, userId, new Date());
+        const decisionAt = this.sources
+          ? await this.sources.decisionTime(tx)
+          : new Date();
+        await this.rewards?.refresh(tx, userId, decisionAt);
         const profile = await tx.loyaltyProfile.findUniqueOrThrow({
           where: { userId },
         });
@@ -359,7 +382,7 @@ export class LoyaltyService {
         }
         // Linearize the UTC month after acquiring the profile, including waits
         // which cross midnight. A replay never reserves a later month's quota.
-        const currentMonth = getUtcMonthKey();
+        const currentMonth = getUtcMonthKey(decisionAt);
         const occupied = await tx.goldUpgradeReservation.findFirst({
           where: { userId, month: currentMonth, releasedAt: null },
           select: { orderId: true },
@@ -892,6 +915,8 @@ export class LoyaltyService {
       orderId: string;
       description: string;
       createdAt: string;
+      expiresAt: string;
+      category: string;
     }>;
     totalCount: number;
   }> {
@@ -908,16 +933,51 @@ export class LoyaltyService {
       this.prisma.pointsTransaction.count({ where: { userId } }),
     ]);
 
+    const orders = transactions.flatMap((t) =>
+      t.type === 'EARN_TICKET' && t.orderId ? [t.orderId] : [],
+    );
+    const purchases = orders.length
+      ? await this.prisma.$queryRaw<{ order_id: string; event_type: string }[]>`
+      SELECT order_id,event_type FROM purchase_composition_facts
+      JOIN reward_snapshots USING(snapshot_id,order_id,user_id,session_id)
+      WHERE user_id=${userId}::uuid AND order_id=ANY(${orders}::uuid[])`
+      : [];
+    const events = new Map(purchases.map((p) => [p.order_id, p.event_type]));
+    const credits = transactions.filter((t) => t.points > 0).map((t) => t.id);
+    const sources = credits.length
+      ? await this.prisma.pointSource.findMany({
+          where: { userId, sourceId: { in: credits } },
+          select: { sourceId: true, originalExpiresAt: true },
+        })
+      : [];
+    const expiry = new Map(
+      sources.map((s) => [s.sourceId, s.originalExpiresAt.toISOString()]),
+    );
     return {
-      transactions: transactions.map((t) => ({
-        id: t.id,
-        type: t.type,
-        points: t.points,
-        balanceAfter: t.balanceAfter,
-        orderId: t.orderId ?? '',
-        description: t.description ?? '',
-        createdAt: t.createdAt.toISOString(),
-      })),
+      transactions: transactions.map((t) => {
+        const event = events.get(t.orderId ?? '');
+        const category =
+          t.type !== 'EARN_TICKET'
+            ? t.type
+            : event === 'PREMIERE'
+              ? 'EARN_PREMIERE'
+              : event === 'SPECIAL'
+                ? 'EARN_SPECIAL'
+                : 'EARN_PURCHASE';
+        return {
+          category,
+          id: t.id,
+          type: t.type,
+          points: t.points,
+          balanceAfter: t.balanceAfter,
+          orderId: t.orderId ?? '',
+          description:
+            historyLabels.get(category) ??
+            (t.points > 0 ? 'Зарахування балів' : 'Списання балів'),
+          expiresAt: expiry.get(t.id) ?? '',
+          createdAt: t.createdAt.toISOString(),
+        };
+      }),
       totalCount,
     };
   }
