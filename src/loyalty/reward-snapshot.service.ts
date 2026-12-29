@@ -147,42 +147,16 @@ export class RewardSnapshotService {
       let birthdayExtra = 0;
       let birthdayGift = false;
       if (birthdayDay) {
-        // A corrected birth date cannot open another budget in the same year.
-        const year = birthdayDay.slice(0, 4);
-        const used = await tx.rewardSnapshot.aggregate({
-          where: {
-            userId,
-            birthdayDay: { startsWith: year },
-            releasedAt: null,
-          },
-          _sum: { birthdayExtra: true },
-          _count: { _all: true },
-        });
-        if (cashMinor >= 15000n) {
-          const reserved =
-            used._count._all &&
-            (await tx.rewardSnapshot.findFirst({
-              where: {
-                userId,
-                birthdayDay: { startsWith: year },
-                birthdayGift: true,
-                releasedAt: null,
-              },
-              select: { snapshotId: true },
-            }));
-          birthdayGift =
-            !reserved &&
-            !(await tx.userBonusGrant.findFirst({
-              where: {
-                userId,
-                grantYear: Number(year),
-                type: { in: ['BIRTHDAY', 'BIRTHDAY_GIFT'] },
-              },
-              select: { id: true },
-            }));
-        }
+        const budget = await this.birthdayBudget(
+          tx,
+          userId,
+          birthdayDay,
+          fixedAt,
+        );
+        birthdayGift =
+          cashMinor >= 15000n && budget.birthdayGiftStatus === 'available';
         birthdayExtra = Math.min(
-          100 - (used._sum.birthdayExtra ?? 0),
+          budget.birthdayRemaining,
           calculate(20000) - normal,
         );
       }
@@ -252,6 +226,77 @@ export class RewardSnapshotService {
         }),
       );
     });
+  }
+
+  birthdayStatus(userId: string) {
+    return withTransactionRetry(this.db, async (tx) => {
+      const facts = await tx.customerFactsProjection.findUnique({
+        where: { userId },
+      });
+      const inactive = (birthdayGiftStatus: string) => ({
+        birthdayGiftStatus,
+        birthdayRemaining: 0,
+      });
+      if (
+        !facts?.appliedRevision ||
+        (await tx.customerFactReceipt.findFirst({
+          where: { userId, state: 'PENDING' },
+          select: { userId: true },
+        }))
+      )
+        return inactive('unknown');
+      if (!facts.dateOfBirth) return inactive('missing_date');
+      const now = await this.now(tx);
+      try {
+        const day = await this.birthday(tx, facts, now);
+        return day
+          ? this.birthdayBudget(tx, userId, day, now)
+          : inactive('ineligible');
+      } catch (error) {
+        if (error instanceof RpcException) return inactive('unknown');
+        throw error;
+      }
+    });
+  }
+
+  private async birthdayBudget(
+    tx: Prisma.TransactionClient,
+    userId: string,
+    day: string,
+    now: Date,
+  ) {
+    // A corrected birth date cannot open another budget in the same year.
+    const year = day.slice(0, 4);
+    const totals = await tx.rewardSnapshot.groupBy({
+      by: ['birthdayGift'],
+      where: {
+        userId,
+        birthdayDay: { startsWith: year },
+        releasedAt: null,
+        OR: [{ startedAt: { not: null } }, { startDeadline: { gt: now } }],
+      },
+      _sum: { birthdayExtra: true },
+    });
+    const issued = await tx.userBonusGrant.findFirst({
+      where: {
+        userId,
+        grantYear: Number(year),
+        type: { in: ['BIRTHDAY', 'BIRTHDAY_GIFT'] },
+      },
+      select: { id: true },
+    });
+    const used = totals.reduce(
+      (sum, row) => sum + (row._sum.birthdayExtra ?? 0),
+      0,
+    );
+    return {
+      birthdayRemaining: 100 - used,
+      birthdayGiftStatus: issued
+        ? 'issued'
+        : totals.some((row) => row.birthdayGift)
+          ? 'reserved'
+          : 'available',
+    };
   }
 
   private async birthday(

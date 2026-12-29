@@ -8,6 +8,7 @@ import { LoyaltyExpirationService } from 'src/loyalty/loyalty-expiration.service
 import {
   SourceAccounting,
   issuePointsSource,
+  debitCheckoutPoints,
 } from 'src/loyalty/points-allocation';
 import { z } from 'zod';
 import { Pool } from 'pg';
@@ -68,6 +69,7 @@ describe('Monolith HTTP → loyalty gRPC/RabbitMQ → achievement delivery', () 
     )
       throw new Error('Invalid Compose arguments');
     const result = spawnSync('docker', [...parsed, ...args], {
+      env: { ...process.env, E2E_TARGET_ECONOMY: 'true' },
       stdio: 'inherit',
     });
     if (result.status !== 0)
@@ -323,109 +325,6 @@ describe('Monolith HTTP → loyalty gRPC/RabbitMQ → achievement delivery', () 
     });
     expect(legacy.status).toBe(200);
     expect(await legacy.json()).toMatchObject({ balance: 160, success: true });
-  });
-
-  it('S14 routes one next-deadline reminder from Loyalty through RabbitMQ to Mailpit', async () => {
-    const recipient = randomUUID();
-    const email = recipient + '@demo.example';
-    const mailbox = required('E2E_MAILPIT_URL') + '/api/v1';
-    await monolith.query(
-      `INSERT INTO "AspNetUsers" (id,email,user_name,first_name,last_name,email_confirmed,phone_number_confirmed,two_factor_enabled,lockout_enabled,access_failed_count)
-      VALUES ($1,$2,$2,'Local','Test',true,false,false,false,0)`,
-      [recipient, email],
-    );
-    const db = new PrismaService(
-      new ConfigService({ DATABASE_URL: required('E2E_LOYALTY_DATABASE_URL') }),
-    );
-    try {
-      const now = Date.now();
-      const expiry = (days: number) => new Date(now + days * 86400000);
-      await db.loyaltyProfile.create({
-        data: {
-          userId: recipient,
-          balance: 300,
-          tier: 'SILVER',
-          balanceExpiresAt: expiry(1),
-        },
-      });
-      await db.$transaction(async (tx) => {
-        for (const [days, amount] of [
-          [1, 40],
-          [3, 35],
-          [7, 50],
-          [14, 25],
-          [30, 70],
-          [90, 80],
-        ]) {
-          const sourceId = randomUUID();
-          await issuePointsSource(tx, {
-            userId: recipient,
-            sourceId,
-            sourceRef: sourceId,
-            amount,
-            issuedAt: new Date(now),
-            originalExpiresAt: expiry(days),
-          });
-        }
-      });
-      const worker = new LoyaltyExpirationService(db, new SourceAccounting());
-      await worker.notifyExpiringUsers();
-      await worker.notifyExpiringUsers();
-      const events = await db.outboxEvent.findMany({
-        where: { aggregateId: recipient, type: 'loyalty.points_expiring' },
-      });
-      expect(events).toHaveLength(1);
-      const inbox = z.object({
-        messages: z.array(
-          z.object({
-            ID: z.string(),
-            To: z.array(z.object({ Address: z.string() })),
-          }),
-        ),
-      });
-      await eventually(
-        async () => {
-          const list = inbox.parse(
-            await (await fetch(mailbox + '/messages')).json(),
-          );
-          const letters = list.messages.filter((m) =>
-            m.To.some((t) => t.Address === email),
-          );
-          if (!letters.length) return false;
-          expect(letters).toHaveLength(1);
-          const letter = z
-            .object({ Text: z.string() })
-            .parse(
-              await (await fetch(mailbox + '/message/' + letters[0].ID)).json(),
-            );
-          expect(letter.Text).toContain('40 бонусних балів');
-          expect(letter.Text).toContain('Local');
-          expect(letter.Text).toContain('https://cinema.demo.example/sessions');
-          expect(letter.Text).toContain('Баланс: 300');
-          const deliveries = await monolith.query<{
-            delivered_at_utc: Date | null;
-          }>(
-            'SELECT delivered_at_utc FROM notification_deliveries WHERE user_id=$1 AND notification_id=$2',
-            [recipient, events[0].id],
-          );
-          if (!deliveries.rows[0]?.delivered_at_utc) return false;
-          expect(deliveries.rows).toHaveLength(1);
-          evidence.push({
-            balance: 300,
-            intents: events.length,
-            delivered: deliveries.rows.length,
-            notificationId: events[0].id,
-            mailpitId: letters[0].ID,
-            points: 40,
-          });
-          return true;
-        },
-        'S14 local Mailpit message',
-        45000,
-      );
-    } finally {
-      await db.$disconnect();
-    }
   });
 
   afterAll(async () => {
@@ -1391,4 +1290,179 @@ describe('Monolith HTTP → loyalty gRPC/RabbitMQ → achievement delivery', () 
       }
     },
   );
+  // The legacy checkout fixtures have balances without sources. Switch only after they finish.
+  describe('S14 source accounting', () => {
+    beforeAll(() => {
+      compose(
+        'up',
+        '--detach',
+        '--no-deps',
+        '--force-recreate',
+        '--wait',
+        '--wait-timeout',
+        '90',
+        'loyalty-service',
+        'monolith-api',
+      );
+    }, 120000);
+    it.each([false, true])(
+      'S14 checks the next deadline through RabbitMQ and Mailpit, spent=%s',
+      async (spent) => {
+        const recipient = randomUUID();
+        const email = recipient + '@demo.example';
+        const mailbox = required('E2E_MAILPIT_URL') + '/api/v1';
+        await monolith.query(
+          `INSERT INTO "AspNetUsers" (id,email,user_name,first_name,last_name,email_confirmed,phone_number_confirmed,two_factor_enabled,lockout_enabled,access_failed_count)
+      VALUES ($1,$2,$2,'Local','Test',true,false,false,false,0)`,
+          [recipient, email],
+        );
+        const db = new PrismaService(
+          new ConfigService({
+            DATABASE_URL: required('E2E_LOYALTY_DATABASE_URL'),
+          }),
+        );
+        try {
+          const now = Date.now();
+          const expiry = (days: number) => new Date(now + days * 86400000);
+          await db.loyaltyProfile.create({
+            data: {
+              userId: recipient,
+              balance: 300,
+              tier: 'SILVER',
+              balanceExpiresAt: expiry(1),
+            },
+          });
+          await db.$transaction(async (tx) => {
+            for (const [days, amount] of [
+              [1, 40],
+              [3, 35],
+              [7, 50],
+              [14, 25],
+              [30, 70],
+              [90, 80],
+            ]) {
+              const sourceId = randomUUID();
+              await issuePointsSource(tx, {
+                userId: recipient,
+                sourceId,
+                sourceRef: sourceId,
+                amount,
+                issuedAt: new Date(now),
+                originalExpiresAt: expiry(days),
+              });
+            }
+          });
+          const worker = new LoyaltyExpirationService(
+            db,
+            new SourceAccounting(),
+          );
+          if (spent) compose('pause', 'monolith-api');
+          try {
+            await worker.notifyExpiringUsers();
+            await worker.notifyExpiringUsers();
+            if (spent) {
+              const debit = await db.$transaction((tx) =>
+                debitCheckoutPoints(
+                  tx,
+                  {
+                    userId: recipient,
+                    amount: 40,
+                    orderId: randomUUID(),
+                    idempotencyKey: randomUUID(),
+                  },
+                  new SourceAccounting(),
+                ),
+              );
+              expect(debit).toMatchObject({ success: true, balanceAfter: 260 });
+            }
+          } finally {
+            if (spent) compose('unpause', 'monolith-api');
+          }
+          const events = await db.outboxEvent.findMany({
+            where: { aggregateId: recipient, type: 'loyalty.points_expiring' },
+          });
+          expect(events).toHaveLength(1);
+          const inbox = z.object({
+            messages: z.array(
+              z.object({
+                ID: z.string(),
+                To: z.array(z.object({ Address: z.string() })),
+              }),
+            ),
+          });
+          await eventually(
+            async () => {
+              const list = inbox.parse(
+                await (await fetch(mailbox + '/messages')).json(),
+              );
+              const letters = list.messages.filter((m) =>
+                m.To.some((t) => t.Address === email),
+              );
+              if (spent) {
+                const skipped = await monolith.query<{ last_error: string }>(
+                  'SELECT last_error FROM notification_deliveries WHERE user_id=$1 AND notification_id=$2 AND status=4',
+                  [recipient, events[0].id],
+                );
+                if (!skipped.rows.length) return false;
+                expect(skipped.rows).toHaveLength(1);
+                expect(skipped.rows[0].last_error).toBe(
+                  'Expiring points source group changed.',
+                );
+                expect(letters).toHaveLength(0);
+                const profile = await db.loyaltyProfile.findUniqueOrThrow({
+                  where: { userId: recipient },
+                });
+                expect(profile.balance).toBe(260);
+                evidence.push({
+                  stale: {
+                    balance: profile.balance,
+                    skipped: skipped.rows.length,
+                    letters: letters.length,
+                    notificationId: events[0].id,
+                  },
+                });
+                return true;
+              }
+              if (!letters.length) return false;
+              expect(letters).toHaveLength(1);
+              const letter = z
+                .object({ Text: z.string() })
+                .parse(
+                  await (
+                    await fetch(mailbox + '/message/' + letters[0].ID)
+                  ).json(),
+                );
+              expect(letter.Text).toContain('40 бонусних балів');
+              expect(letter.Text).toContain('Local');
+              expect(letter.Text).toContain(
+                'https://cinema.demo.example/sessions',
+              );
+              expect(letter.Text).toContain('Баланс: 300');
+              const deliveries = await monolith.query<{
+                delivered_at_utc: Date | null;
+              }>(
+                'SELECT delivered_at_utc FROM notification_deliveries WHERE user_id=$1 AND notification_id=$2',
+                [recipient, events[0].id],
+              );
+              if (!deliveries.rows[0]?.delivered_at_utc) return false;
+              expect(deliveries.rows).toHaveLength(1);
+              evidence.push({
+                balance: 300,
+                intents: events.length,
+                delivered: deliveries.rows.length,
+                notificationId: events[0].id,
+                mailpitId: letters[0].ID,
+                points: 40,
+              });
+              return true;
+            },
+            'S14 local Mailpit message',
+            45000,
+          );
+        } finally {
+          await db.$disconnect();
+        }
+      },
+    );
+  });
 });

@@ -14,6 +14,7 @@ export interface PointsExpiringOutboxPayload {
   points: number;
   expiresAt: string;
   window?: string;
+  expirySourceKey?: string;
 }
 
 @Injectable()
@@ -45,6 +46,7 @@ export class PointsExpiringListener {
             points: payload.points,
             expiresAt: payload.expiresAt,
             window: payload.window ?? '30d',
+            expirySourceKey: payload.expirySourceKey,
           })
             .setOptions({ messageId: notificationId, persistent: true })
             .build(),

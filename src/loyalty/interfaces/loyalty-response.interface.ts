@@ -22,6 +22,9 @@ export interface GetFullProfileResponse {
   tierExpiresAt: string;
   balanceExpiresAt: string;
   expiringPoints?: number;
+  expirySourceKey?: string;
+  birthdayGiftStatus?: string;
+  birthdayRemaining?: number;
   isBirthdayWeek: boolean;
   goldUpgradeAvailable: boolean;
   goldUpgradeStatusReason: string;

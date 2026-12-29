@@ -9,6 +9,7 @@ import {
 } from '../prisma/profile-transaction';
 import { Tier } from 'src/generated/prisma/enums';
 import { Prisma } from 'src/generated/prisma/client';
+import { RewardSnapshotService } from './reward-snapshot.service';
 import { PurchaseRewardService } from './purchase-reward.service';
 import { TicketPurchasedDto } from './dto/ticked-purchased.dto';
 import EventEmitter2 from 'eventemitter2';
@@ -100,6 +101,7 @@ export class LoyaltyService {
     private readonly achievementsService: AchievementsService,
     @Optional() private readonly sources?: SourceAccounting,
     @Optional() private readonly rewards?: PurchaseRewardService,
+    @Optional() private readonly snapshots?: RewardSnapshotService,
   ) {}
 
   private async sourceBalance(userId: string) {
@@ -187,6 +189,8 @@ export class LoyaltyService {
           ? qualification.tierExpiresAt
           : profile.tierExpiresAt
         )?.toISOString() ?? '',
+      ...(await this.snapshots?.birthdayStatus(userId)),
+      expirySourceKey: source?.expirySourceKey ?? '',
       expiringPoints: source?.expiring ?? 0,
       balanceExpiresAt:
         (source ? source.expiry : profile.balanceExpiresAt)?.toISOString() ??

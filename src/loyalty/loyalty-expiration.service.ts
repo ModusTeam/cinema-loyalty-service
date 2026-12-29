@@ -141,6 +141,9 @@ export class LoyaltyExpirationService {
                 payload: {
                   notificationId,
                   userId: profile.userId,
+                  ...(source?.expirySourceKey
+                    ? { expirySourceKey: source.expirySourceKey }
+                    : {}),
                   points: source?.expiring ?? profile.balance,
                   expiresAt: expiresAtIso,
                   window: windowKey,

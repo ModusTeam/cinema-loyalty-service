@@ -106,6 +106,7 @@ describe('T016 ExpiryDeliveryRetry outbox on PostgreSQL', () => {
     expect(rows[0].payload).toMatchObject({
       points: 40,
       expiresAt: deadline(1).toISOString(),
+      expirySourceKey: expect.stringMatching(/^[0-9a-f]{64}$/),
     });
   });
   it('stages deterministic notificationId once across concurrent replicas, creates new ID for new deadline, and retries after broker outage', async () => {

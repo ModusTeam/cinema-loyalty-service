@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { Prisma } from 'src/generated/prisma/client';
 import { lockLoyaltyProfile } from 'src/prisma/profile-transaction';
 import {
@@ -192,7 +192,9 @@ async function pointsAvailabilityAt(
   tx: Prisma.TransactionClient,
   userId: string,
   decisionAt: Date,
+  sourceGroup?: { key: string },
 ) {
+  let groupHash = sourceGroup ? createHash('sha256') : null;
   const result: PointsAvailability & { expiring: number } = {
     expiring: 0,
     decisionAt,
@@ -223,14 +225,21 @@ async function pointsAvailabilityAt(
       ) {
         result.nextExpiry = source.effectiveExpiry;
         result.expiring = 0;
+        if (sourceGroup) groupHash = createHash('sha256');
       }
       if (
         source.effectiveExpiry &&
         source.effectiveExpiry.getTime() === result.nextExpiry?.getTime()
-      )
+      ) {
         result.expiring += source.available;
+        if (source.available > 0) groupHash?.update(source.sourceId);
+      }
     }
-    if (sources.length < AVAILABILITY_BATCH_SIZE) return result;
+    if (sources.length < AVAILABILITY_BATCH_SIZE) {
+      if (sourceGroup && groupHash && result.expiring > 0)
+        sourceGroup.key = groupHash.digest('hex');
+      return result;
+    }
     afterSourceId = sources[sources.length - 1].sourceId;
   }
 }
@@ -1484,8 +1493,15 @@ export class SourceAccounting {
   async available(tx: Prisma.TransactionClient, userId: string) {
     const decisionAt = await availabilityDecisionTime(tx, userId);
     await expiryProjectionBasis(tx, userId, decisionAt, []);
-    const projection = await pointsAvailabilityAt(tx, userId, decisionAt);
+    const sourceGroup = { key: '' };
+    const projection = await pointsAvailabilityAt(
+      tx,
+      userId,
+      decisionAt,
+      sourceGroup,
+    );
     return {
+      expirySourceKey: sourceGroup.key,
       balance: Number(projection.spendable),
       expiry: projection.nextExpiry,
       expiring: projection.expiring,

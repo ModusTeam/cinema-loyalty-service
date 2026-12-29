@@ -88,6 +88,7 @@ services:
     ports: ['127.0.0.1::3000', '127.0.0.1::50051']
     environment:
       DATABASE_URL: postgresql://postgres:postgres@loyalty-db:5432/cinema_loyalty_db
+      LOYALTY_TARGET_ECONOMY: ${E2E_TARGET_ECONOMY:-false}
       REDIS_HOST: loyalty-redis
       REDIS_PORT: '6379'
       REDIS_PASSWORD: redis_password

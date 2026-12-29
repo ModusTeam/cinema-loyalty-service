@@ -122,8 +122,7 @@ it('serializes start against release and rejects a foreign owner', async () => {
   expect(start.state).toBe(release.state);
   expect(['STARTED', 'RELEASED']).toContain(start.state);
 });
-it('reserves only the remaining birthday budget, including the Kyiv leap-day anniversary', async () => {
-  time = new Date('2027-02-28T21:59:00Z');
+async function birthdayHistory(completedAtUtc = '2026-01-02T00:00:00.000000Z') {
   const { userId } = request;
   const sessionId = randomUUID();
   await db.customerFactsProjection.update({
@@ -152,9 +151,15 @@ it('reserves only the remaining birthday budget, including the Kyiv leap-day ann
       eventId: randomUUID(),
       revision: 1,
       schemaVersion: 1,
-      completedAtUtc: '2026-01-02T00:00:00.000000Z',
+      completedAtUtc,
     },
   });
+  return sessionId;
+}
+it('reserves only the remaining birthday budget, including the Kyiv leap-day anniversary', async () => {
+  time = new Date('2027-02-28T21:59:00Z');
+  const { userId } = request;
+  await birthdayHistory();
   const a = { ...request, cashMinor: '160000', eventType: 'STANDARD' as const };
   const b = { ...a, orderId: randomUUID(), attemptId: randomUUID() };
   const results = await Promise.all([service.prepare(a), service.prepare(b)]);
@@ -170,6 +175,107 @@ it('reserves only the remaining birthday budget, including the Kyiv leap-day ann
   });
   expect(started.birthdayExtra).toBe(results[0].birthdayExtra);
   expect(started.state).toBe('STARTED');
+});
+
+it.each(['registration', 'date', 'refund', 'completion'])(
+  'S13 excludes late or invalid evidence: %s',
+  async (reason) => {
+    time = new Date('2027-02-28T10:00:00Z');
+    const { userId } = request;
+    const sessionId = await birthdayHistory(
+      reason === 'completion' ? '2027-02-27T22:00:00.000000Z' : undefined,
+    );
+    if (reason === 'registration' || reason === 'date')
+      await db.customerFactsProjection.update({
+        where: { userId },
+        data:
+          reason === 'date'
+            ? { dobFirstSetAtUtc: time }
+            : { registeredAtUtc: new Date('2027-01-28T22:00:00.001Z') },
+      });
+    if (reason === 'refund') {
+      const p = await db.purchaseCompositionFact.findFirstOrThrow({
+        where: { userId },
+      });
+      await db.refundConfirmedFact.create({
+        data: {
+          eventId: randomUUID(),
+          refundOperationId: randomUUID(),
+          purchaseId: p.eventId,
+          orderId: p.orderId,
+          userId,
+          sessionId,
+          schemaVersion: 1,
+          paidAmount: 1,
+          currency: 'UAH',
+          confirmedAtUtc: new Date('2027-02-27T21:59:59Z'),
+          fingerprint: 'x'.repeat(64),
+        },
+      });
+    }
+    expect((await service.prepare(request)).birthdayEligible).toBe(false);
+  },
+);
+
+it('S13 shares the annual budget after a date correction and shows the remaining gift state', async () => {
+  const { userId } = request;
+  time = new Date('2028-02-29T10:00:00Z');
+  const status = () => service.birthdayStatus(userId);
+  expect((await status()).birthdayGiftStatus).toBe('missing_date');
+  await birthdayHistory();
+  expect(await status()).toMatchObject({
+    birthdayGiftStatus: 'available',
+    birthdayRemaining: 100,
+  });
+  const prepare = async (cashMinor: string) => {
+    const order = {
+      ...request,
+      orderId: randomUUID(),
+      attemptId: randomUUID(),
+      cashMinor,
+      eventType: 'STANDARD' as const,
+      pointsUsed: 0,
+    };
+    const result = await service.prepare(order);
+    return service.transition({
+      ...order,
+      snapshotId: result.snapshotId,
+      action: 'START',
+    });
+  };
+  await prepare('24000');
+  expect(await status()).toMatchObject({
+    birthdayGiftStatus: 'reserved',
+    birthdayRemaining: 88,
+  });
+  await db.userBonusGrant.create({
+    data: { userId, grantYear: 2028, type: 'BIRTHDAY_GIFT', points: 25 },
+  });
+  expect(await status()).toMatchObject({
+    birthdayGiftStatus: 'issued',
+    birthdayRemaining: 88,
+  });
+  await prepare('162000');
+  await db.customerFactsProjection.update({
+    where: { userId },
+    data: { dateOfBirth: new Date('2000-03-01Z') },
+  });
+  time = new Date('2028-03-01T10:00:00Z');
+  expect(await prepare('40000')).toMatchObject({
+    reward: 27,
+    birthdayExtra: 7,
+  });
+  expect(await prepare('40000')).toMatchObject({
+    reward: 20,
+    birthdayExtra: 0,
+  });
+  expect(await status()).toMatchObject({
+    birthdayGiftStatus: 'issued',
+    birthdayRemaining: 0,
+  });
+  expect(
+    await db.rewardSnapshot.count({ where: { userId, birthdayGift: true } }),
+  ).toBe(1);
 });
 
 it.each([

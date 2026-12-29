@@ -155,6 +155,8 @@ try {
       'utf8',
     ),
   );
+  const stale = checkout.find((item) => item.stale)?.stale;
+  if (!stale) throw new Error('Missing S14 stale delivery evidence');
   const reminders = checkout.filter((item) => item.mailpitId);
   if (reminders.length !== 1) throw new Error('Expected one Mailpit delivery');
   const identity = capture('docker', [
@@ -190,7 +192,7 @@ try {
   );
   writeFileSync(
     '.tmp/expiry-transport.json',
-    JSON.stringify({ ...reminders[0], externalSends: 0 }, null, 2),
+    JSON.stringify({ ...reminders[0], stale, externalSends: 0 }, null, 2),
   );
 } catch (error) {
   console.error(error instanceof Error ? error.message : error);
