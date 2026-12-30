@@ -404,18 +404,16 @@ async function main() {
       }
       // Reproduce expiry runs at the source deadlines. One late sweep would order
       // multiple overdue credits by local UUID and change intermediate balances.
-      const overdue = await db.pointSource.findMany({
-        where: {
-          userId,
-          remaining: { gt: 0 },
-          originalExpiresAt: { lt: reference },
-        },
-        select: { originalExpiresAt: true },
-        orderBy: { originalExpiresAt: 'asc' },
-        distinct: ['originalExpiresAt'],
-      });
-      for (const { originalExpiresAt } of overdue) {
-        await clock.run(originalExpiresAt, () => rewards.reconcile(userId));
+      const overdue = await db.$queryRaw<{ deadline: Date }[]>`
+        SELECT deadline FROM (
+          SELECT original_expires_at AS deadline FROM point_sources
+          WHERE user_id=${userId}::uuid AND remaining>extended_remaining
+          UNION
+          SELECT e.expires_at FROM point_sources s JOIN point_source_extensions e USING(user_id,source_id)
+          WHERE s.user_id=${userId}::uuid AND s.extended_remaining>0
+        ) active WHERE deadline<${reference} ORDER BY deadline`;
+      for (const { deadline } of overdue) {
+        await clock.run(deadline, () => rewards.reconcile(userId));
       }
       await clock.run(reference, () => rewards.reconcile(userId));
     }

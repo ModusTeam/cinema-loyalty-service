@@ -211,6 +211,7 @@ describe('T017 TicketPurchased v2 & T018 RefundConfirmedV1 facts on PostgreSQL',
 
   it('T017 rejects unknown schemaVersion and invalid composition bounds', async () => {
     const base = {
+      sessionId: randomUUID(),
       eventId: randomUUID(),
       userId,
       orderId: randomUUID(),

@@ -511,7 +511,11 @@ Changed parameters under one key conflict. Read current state via
 symbolic IDs and only the fields being varied. T024 must supply valid remaining
 fields and authenticated subjects before testing HTTP.
 
-TicketPurchased accepts unversioned v1 or numeric schemaVersion 1. Preserve eventId
+TicketPurchased accepts unversioned v1 and numeric versions 1 and 2. Legacy
+v1 purchases follow the original accrual path. In compatibility mode v2 records
+composition and follows legacy accrual. With LOYALTY_TARGET_ECONOMY=true, new v2
+purchases require a matching started reward snapshot and qualify after session
+completion. Preserve eventId
 on replay. Unknown versions and conflicting facts go to quarantine. Older processed
 rows without a fingerprint retain eventId-only deduplication.
 
@@ -802,3 +806,26 @@ Accounting writes must use the transaction-scoped helpers and database decision 
 Reversal, debt, active expiry, ledger integration and writer cutover remain unimplemented. A later coordinated cutover must migrate every writer before relying on allocation totals. This additive dormant foundation alone does not satisfy the full Stage 2 cutover acceptance criteria. The focused tests exercise bounded multi-source cases; production fan-out, contention latency and capacity still require measurement before activation. Before activation, benchmark full restorations with 100 and 1000 funding splits plus 10 concurrent operations on the same and different profiles; record transaction/lock-wait p95 and p99, query counts and PostgreSQL buffer use against the configured transaction timeout.
 
 The PostgreSQL integration runner owns serial execution because suites share one disposable database and override its decision clock. Worker-mode flags (including --no-runInBand, --maxWorkers and aliases) and the end-of-options marker are rejected before Docker startup; normal Jest test filters remain supported.
+
+### Annual counter migration
+
+Before enabling writers, pause jobs and consumers. Check for historical rows with
+`SELECT user_id, year_points, year_visits FROM loyalty_profiles WHERE stats_year IS NULL`.
+If any remain, establish the UTC counter year from audited records. Do not guess
+from the current date. If counters mix periods, reconcile those separately first.
+From a secure directory containing a reviewed `annual-periods.csv` with header
+`user_id,stats_year,expected_points,expected_visits`, run
+`psql -X -f /path/to/scripts/reconcile-annual-periods.sql` against the intended
+database. The transaction fails on missing rows, duplicate IDs, stale counters
+or invalid dates. Keep writers paused until the query returns no rows.
+
+Existing installations must retain applied migration checksums. On large
+databases, schedule the original refund CHECK migration during a maintenance
+window. For new constraints, add them NOT VALID and validate in a separate
+transaction before accepting writes.
+
+Before switching to the target economy, keep writers paused and run
+`bun run check:economy` against the migrated database. It locks one profile at a time,
+checks annual periods and runs the checkout source projection without issuing credits.
+A nonzero exit blocks activation. Reconcile any legacy balances against their ledger
+before retrying. Never use a mode switch to repair historical balances.

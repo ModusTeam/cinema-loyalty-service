@@ -1,3 +1,4 @@
+import { PurchaseRewardService } from './purchase-reward.service';
 import { Injectable, Logger, Optional } from '@nestjs/common';
 import { SourceAccounting } from './points-allocation';
 import { PrismaService } from '../prisma/prisma.service';
@@ -41,6 +42,7 @@ export class AdminLoyaltyService {
     private readonly prisma: PrismaService,
     private readonly calculator: LoyaltyCalculatorService,
     @Optional() private readonly sources?: SourceAccounting,
+    @Optional() private readonly rewards?: PurchaseRewardService,
   ) {}
 
   async getUserBalanceGrpc(userId: string) {
@@ -296,11 +298,12 @@ export class AdminLoyaltyService {
       this.prisma,
       async (tx) => {
         await lockLoyaltyProfile(tx, userId, true);
+        const at = await this.sources?.settle(tx, userId);
+        if (at) await this.rewards?.refresh(tx, userId, at);
         const profile = await tx.loyaltyProfile.findUniqueOrThrow({
           where: { userId },
         });
-        if (this.sources) await this.sources.settle(tx, userId);
-        else await expireLockedBalance(tx, profile);
+        if (!this.sources) await expireLockedBalance(tx, profile);
         if (profile.tier === 'GOLD') {
           throw new RpcException({
             code: GrpcStatus.ALREADY_EXISTS,

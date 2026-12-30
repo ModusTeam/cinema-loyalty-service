@@ -104,32 +104,39 @@ export class LoyaltyService {
     @Optional() private readonly snapshots?: RewardSnapshotService,
   ) {}
 
-  private async sourceBalance(userId: string) {
+  private async readProfile(userId: string) {
     const sources = this.sources;
-    return sources
-      ? withTransactionRetry(this.prisma, (tx) => sources.available(tx, userId))
-      : null;
+    if (!sources) {
+      const profile = await this.prisma.loyaltyProfile.upsert({
+        where: { userId },
+        create: { userId },
+        update: {},
+      });
+      return { profile, source: null, qualification: undefined };
+    }
+    return withTransactionRetry(
+      this.prisma,
+      async (tx) => {
+        await lockLoyaltyProfile(tx, userId, true);
+        const qualification = await this.rewards?.refresh(
+          tx,
+          userId,
+          await sources.decisionTime(tx),
+        );
+        const source = await sources.available(tx, userId);
+        const profile = await tx.loyaltyProfile.findUniqueOrThrow({
+          where: { userId },
+        });
+        return { profile, source, qualification };
+      },
+      sources.transactionOptions,
+    );
   }
 
   async getBalance(userId: string): Promise<GetBalanceResponse> {
-    await this.rewards?.refreshProfile(userId);
-    const profile = await this.prisma.loyaltyProfile.upsert({
-      where: { userId },
-      create: { userId },
-      update: {},
-      select: {
-        balance: true,
-        balanceExpiresAt: true,
-        lifetimePoints: true,
-        yearPoints: true,
-        tier: true,
-      },
-    });
-
+    const { profile, source } = await this.readProfile(userId);
     return {
-      balance:
-        (await this.sourceBalance(userId))?.balance ??
-        availableBalance(profile),
+      balance: source?.balance ?? availableBalance(profile),
       lifetimePoints: profile.lifetimePoints,
       yearPoints: profile.yearPoints,
       tier: LoyaltyMapper.toGrpcTier(profile.tier),
@@ -137,14 +144,7 @@ export class LoyaltyService {
   }
 
   async getFullProfile(userId: string): Promise<GetFullProfileResponse> {
-    const qualification = await this.rewards?.refreshProfile(userId);
-    const profile = await this.prisma.loyaltyProfile.upsert({
-      where: { userId },
-      create: { userId },
-      update: {},
-    });
-
-    const source = await this.sourceBalance(userId);
+    const { profile, source, qualification } = await this.readProfile(userId);
     const currentMonth = getUtcMonthKey();
     const activeReservations =
       await this.prisma.goldUpgradeReservation.findMany({
@@ -421,11 +421,6 @@ export class LoyaltyService {
 
   async processTicketPurchase(msg: TicketPurchasedDto): Promise<void> {
     const effectiveSchemaVersion = msg.schemaVersion ?? 1;
-    if (
-      this.rewards &&
-      (!msg.rewardSnapshotId || !Number.isInteger(msg.pointsUsed ?? 0))
-    )
-      throw new PermanentMessageError('INVALID_PURCHASE_PAYLOAD');
     if (effectiveSchemaVersion !== 1 && effectiveSchemaVersion !== 2) {
       throw new PermanentMessageError('INVALID_PURCHASE_PAYLOAD');
     }
@@ -518,6 +513,13 @@ export class LoyaltyService {
             return;
           }
 
+          if (
+            this.rewards &&
+            effectiveSchemaVersion === 2 &&
+            (!msg.rewardSnapshotId || !Number.isInteger(msg.pointsUsed ?? 0))
+          )
+            throw new PermanentMessageError('INVALID_PURCHASE_PAYLOAD');
+
           const pointsUsed = await this.resolvePointsUsedForOrder(msg, trx);
           const snapshot = await trx.rewardSnapshot.findFirst({
             where: { orderId: msg.orderId, releasedAt: null },
@@ -582,7 +584,7 @@ export class LoyaltyService {
             }
           }
 
-          if (this.rewards) return;
+          if (this.rewards && effectiveSchemaVersion === 2) return;
           const at = await this.sources?.settle(trx, msg.userId);
           const profile = await currentStatsProfile(trx, msg.userId);
           const multiplier = this.calculator.resolveMultiplier(
@@ -710,7 +712,8 @@ export class LoyaltyService {
         },
         this.sources?.transactionOptions,
       );
-      await this.rewards?.reconcile(msg.userId);
+      if (effectiveSchemaVersion === 2)
+        await this.rewards?.reconcile(msg.userId);
     } catch (error: unknown) {
       this.logger.error(
         `operation=TicketPurchased code=${classifyMessageFailure(error).code}`,
@@ -835,12 +838,16 @@ export class LoyaltyService {
       select: { balance: true, balanceExpiresAt: true },
     });
 
+    const sources = this.sources;
+    const source =
+      sources && profile
+        ? await withTransactionRetry(this.prisma, (tx) =>
+            sources.available(tx, userId),
+          )
+        : null;
     const pointsToDeduct = Math.floor(
       Math.min(
-        profile
-          ? ((await this.sourceBalance(userId))?.balance ??
-              availableBalance(profile))
-          : 0,
+        profile ? (source?.balance ?? availableBalance(profile)) : 0,
         orderAmount * LOYALTY_RULES.MAX_DISCOUNT_FRACTION,
       ),
     );

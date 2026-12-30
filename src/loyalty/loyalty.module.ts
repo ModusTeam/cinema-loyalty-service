@@ -3,6 +3,7 @@ import { CustomerFactsChangedConsumer } from './consumers/customer-facts-changed
 import { Module } from '@nestjs/common';
 import { ConfigModule, ConfigService } from '@nestjs/config';
 import { ClientsModule } from '@nestjs/microservices';
+import { PrismaService } from '../prisma/prisma.service';
 import { PrismaModule } from '../prisma/prisma.module';
 import { LoyaltyService } from './loyalty.service';
 import { LoyaltyController } from './loyalty.controller';
@@ -34,10 +35,22 @@ import { RefundConfirmedConsumer } from './consumers/refund-confirmed.consumer';
 import { SourceAccounting } from './points-allocation';
 import { PurchaseRewardService } from './purchase-reward.service';
 
-const targetEconomyProviders =
-  process.env.LOYALTY_TARGET_ECONOMY === 'true'
-    ? [SourceAccounting, PurchaseRewardService]
-    : [];
+const targetEconomyProviders = [
+  {
+    provide: SourceAccounting,
+    inject: [ConfigService],
+    useFactory: (config: ConfigService) =>
+      config.get<string>('LOYALTY_TARGET_ECONOMY') === 'true'
+        ? new SourceAccounting()
+        : undefined,
+  },
+  {
+    provide: PurchaseRewardService,
+    inject: [PrismaService, SourceAccounting],
+    useFactory: (db: PrismaService, sources?: SourceAccounting) =>
+      sources ? new PurchaseRewardService(db, sources) : undefined,
+  },
+];
 
 @Module({
   imports: [
@@ -89,6 +102,6 @@ const targetEconomyProviders =
     RmqDeliveryService,
     ...targetEconomyProviders,
   ],
-  exports: [LoyaltyService, LoyaltyCalculatorService],
+  exports: [LoyaltyService, LoyaltyCalculatorService, SourceAccounting],
 })
 export class LoyaltyModule {}

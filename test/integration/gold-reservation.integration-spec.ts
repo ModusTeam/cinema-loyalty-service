@@ -26,6 +26,15 @@ describe('GOLD monthly quota reservation isolation (D8 / T011)', () => {
   beforeAll(async () => {
     const databaseUrl = process.env.INTEGRATION_DATABASE_URL;
     if (!databaseUrl) throw new Error('Run bun run test:integration');
+    const target = new URL(databaseUrl);
+    if (
+      target.hostname !== '127.0.0.1' ||
+      target.pathname !== '/loyalty_integration' ||
+      target.username !== 'loyalty_test' ||
+      target.search ||
+      !['postgres:', 'postgresql:'].includes(target.protocol)
+    )
+      throw new Error('Disposable integration DB required');
     module = await Test.createTestingModule({
       providers: [
         PrismaService,

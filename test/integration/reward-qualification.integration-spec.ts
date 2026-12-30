@@ -411,6 +411,12 @@ it.each([
         app.get(PurchaseRewardService).refresh(tx, userId, at),
       );
     await refresh();
+    await refresh();
+    expect(
+      await db.outboxEvent.count({
+        where: { aggregateId: userId, type: 'loyalty.tier_upgraded' },
+      }),
+    ).toBe(1);
     expect(await profile()).toMatchObject({
       tier,
       yearVisits: 0,
@@ -650,13 +656,74 @@ it('T021: counts zero-cash VIP with GOLD+points, ignores Premium as VIP, keeps V
   expect(await profile()).toMatchObject({ yearVisits: 2, yearPoints: 6 });
 });
 
+it('accepts a delayed v1 purchase exactly once after cutover', async () => {
+  const event = {
+    schemaVersion: 1,
+    eventId: randomUUID(),
+    userId,
+    orderId: randomUUID(),
+    totalAmount: 200,
+    ticketAmount: 200,
+    foodAmount: 0,
+    paidAmount: 200,
+    pointsUsed: 0,
+    eventType: EventType.STANDARD,
+    ticketCount: 1,
+    purchasedAt: new Date().toISOString(),
+  };
+  const service = app.get(LoyaltyService);
+  await service.processTicketPurchase(event);
+  const before = await service.getBalance(userId);
+  expect(before.balance).toBeGreaterThan(0);
+  await service.processTicketPurchase(event);
+  expect(await service.getBalance(userId)).toEqual(before);
+  expect(await db.pointSource.count({ where: { userId } })).toBe(1);
+});
+
+it('rejects a command result with no operation', async () => {
+  await expect(
+    db.processedEvent.create({
+      data: {
+        eventId: randomUUID(),
+        userId,
+        orderId: randomUUID(),
+        amount: 75,
+        balanceAfter: 10,
+      },
+    }),
+  ).rejects.toThrow(/processed_events_operation_present/);
+});
+
+it('renews an expired manual GOLD grant under the profile lock', async () => {
+  await db.loyaltyProfile.update({
+    where: { userId },
+    data: { tier: 'GOLD', tierExpiresAt: new Date(0) },
+  });
+  await app
+    .get(AdminLoyaltyService)
+    .grantVipStatusGrpc(userId, 'admin', 'renewal');
+  expect((await profile()).tierExpiresAt?.getTime()).toBeGreaterThan(
+    Date.now(),
+  );
+});
+
 it('T022: late BullMQ achievement job is ignored after refund, available points offset partial reversal debt, and GOLD reservation stays untouched', async () => {
   const goldOrderId = randomUUID();
   await db.goldUpgradeReservation.create({
     data: { userId, month: '2025-02', orderId: goldOrderId },
   });
 
-  // Grant 10 independent points via admin + 6 points via qualifying purchase.
+  const achievement = await db.achievement.create({
+    data: {
+      code: 'VISITS_1',
+      name: 'First visit',
+      description: 'One visit',
+      icon: 'ticket',
+      category: 'SPECIAL',
+      criteria: { field: 'TICKET_PURCHASED', operator: 'gte', target: 1 },
+      rewardPoints: 0,
+    },
+  });
   const admin = app.get(AdminLoyaltyService);
   await admin.modifyPointsGrpc(userId, 'admin', 3, 'other', 'other-' + userId);
   const p = await purchase(4, 1, 0, 200); // earns 6
@@ -688,6 +755,11 @@ it('T022: late BullMQ achievement job is ignored after refund, available points 
     },
   });
   expect((await profile()).balance).toBe(0);
+
+  const progress = await db.userAchievement.findMany({
+    where: { userId, achievementId: achievement.id },
+  });
+  expect(progress).toMatchObject([{ current: 0, isUnlocked: false }]);
 
   // RefundConfirmedFact MUST NOT emit REFUND ledger rows or release GOLD reservations.
   expect(

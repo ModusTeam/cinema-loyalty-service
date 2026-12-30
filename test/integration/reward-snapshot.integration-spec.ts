@@ -177,7 +177,7 @@ it('reserves only the remaining birthday budget, including the Kyiv leap-day ann
   expect(started.state).toBe('STARTED');
 });
 
-it.each(['registration', 'date', 'refund', 'completion'])(
+it.each(['registration', 'date', 'refund', 'partial', 'completion'])(
   'S13 excludes late or invalid evidence: %s',
   async (reason) => {
     time = new Date('2027-02-28T10:00:00Z');
@@ -193,7 +193,7 @@ it.each(['registration', 'date', 'refund', 'completion'])(
             ? { dobFirstSetAtUtc: time }
             : { registeredAtUtc: new Date('2027-01-28T22:00:00.001Z') },
       });
-    if (reason === 'refund') {
+    if (reason === 'refund' || reason === 'partial') {
       const p = await db.purchaseCompositionFact.findFirstOrThrow({
         where: { userId },
       });
@@ -206,14 +206,16 @@ it.each(['registration', 'date', 'refund', 'completion'])(
           userId,
           sessionId,
           schemaVersion: 1,
-          paidAmount: 1,
+          paidAmount: reason === 'partial' ? 0.99 : 1,
           currency: 'UAH',
           confirmedAtUtc: new Date('2027-02-27T21:59:59Z'),
           fingerprint: 'x'.repeat(64),
         },
       });
     }
-    expect((await service.prepare(request)).birthdayEligible).toBe(false);
+    expect((await service.prepare(request)).birthdayEligible).toBe(
+      reason === 'partial',
+    );
   },
 );
 

@@ -242,11 +242,22 @@ describe('SESSION_COMPLETED through Nest RMQ and PostgreSQL', () => {
         purchasedAt: paid,
       },
     });
-    await start(false, true);
-    await start(false, true);
-    await publish(fact);
-    await publish(fact);
-    await until(completed, (count) => count >= 1);
+    const first = await start(false, true);
+    const second = await start(false, true);
+    // Different wire bytes, identical business fact. Both consumers must enter the handler.
+    await Promise.all([
+      publish(fact),
+      publish(Object.fromEntries(Object.entries(fact).reverse())),
+    ]);
+    await until(
+      () => [first, second],
+      (active) =>
+        active.every((worker) =>
+          worker.messages.some((m) => m.kind === 'ready-to-qualify'),
+        ),
+    );
+    for (const worker of [first, second]) worker.child.send('qualify');
+    await until(completed, (count) => count === 2);
     expect(
       await prisma.loyaltyProfile.findUniqueOrThrow({ where: { userId } }),
     ).toMatchObject({ balance: 6, lifetimePoints: 6 });

@@ -1,3 +1,4 @@
+import { OutboxEventType, AggregateType } from './enums/loyalty.enums';
 import { Injectable } from '@nestjs/common';
 import { Prisma, Tier } from 'src/generated/prisma/client';
 import { PrismaService } from 'src/prisma/prisma.service';
@@ -207,7 +208,7 @@ export class PurchaseRewardService {
  FROM qualification_periods CROSS JOIN current_period WHERE user_id=${userId}::uuid`;
     const profile = await tx.loyaltyProfile.findUniqueOrThrow({
       where: { userId },
-      select: { tierExpiresAt: true },
+      select: { tierExpiresAt: true, tier: true },
     });
     const tier =
       (profile.tierExpiresAt && profile.tierExpiresAt > at) ||
@@ -224,6 +225,17 @@ export class PurchaseRewardService {
         tier,
       },
     });
+    const ranks = { BRONZE: 0, SILVER: 1, GOLD: 2 };
+    if (ranks[tier] > ranks[profile.tier]) {
+      await tx.outboxEvent.create({
+        data: {
+          type: OutboxEventType.TIER_UPGRADED,
+          aggregateType: AggregateType.LOYALTY_PROFILE,
+          aggregateId: userId,
+          payload: { userId, oldTier: profile.tier, newTier: tier },
+        },
+      });
+    }
     const manual = profile.tierExpiresAt;
     const tierExpiresAt =
       manual &&

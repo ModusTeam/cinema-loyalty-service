@@ -54,6 +54,7 @@ enum Tier {
 }
 
 model LoyaltyProfile {
+  rewardEntitlements RewardEntitlement[]
   id     String @id @default(uuid()) @db.Uuid
   userId String @unique @map("user_id") @db.Uuid
 
@@ -111,6 +112,7 @@ model ProcessedEvent {
 }
 
 model PointDebt {
+  rewardReversal RewardReversal?
   id String @id @default(uuid()) @db.Uuid
   userId String @map("user_id") @db.Uuid
   originRef String @map("origin_ref") @db.VarChar(128)
@@ -134,6 +136,8 @@ model PointDebtSettlement {
 }
 
 model PointsTransaction {
+  rewardEntitlement RewardEntitlement?
+  rewardReversal RewardReversal?
   debtSettlements PointDebtSettlement[]
   id                  String            @id @default(uuid()) @db.Uuid
   userId              String            @map("user_id") @db.Uuid
@@ -567,6 +571,7 @@ model RewardSnapshot {
 }
 
 model PurchaseCompositionFact {
+  rewardEntitlement RewardEntitlement?
   paidAmount Decimal? @map("paid_amount") @db.Decimal(18,2)
   snapshotId String? @unique @map("snapshot_id") @db.Uuid
   eventId        String   @id @map("event_id") @db.Uuid
@@ -619,4 +624,36 @@ model GoldCompensation {
 
   @@index([userId])
   @@map("gold_compensations")
+}
+
+model RewardEntitlement {
+  userId      String   @map("user_id") @db.Uuid
+  entitlement String
+  orderId     String?  @unique @map("order_id") @db.Uuid
+  sourceId    String?  @unique @map("source_id") @db.Uuid
+  amount      Int
+  revokedAt   DateTime? @map("revoked_at") @db.Timestamptz(6)
+  user        LoyaltyProfile @relation(fields: [userId], references: [userId], onDelete: NoAction, onUpdate: NoAction)
+  purchase    PurchaseCompositionFact? @relation(fields: [orderId], references: [orderId], onDelete: NoAction, onUpdate: NoAction)
+  source      PointsTransaction? @relation(fields: [sourceId], references: [id], onDelete: NoAction, onUpdate: NoAction)
+  reversals   RewardReversal[]
+
+  @@id([userId, entitlement])
+  @@map("reward_entitlements")
+}
+
+model RewardReversal {
+  id            String @id @db.Uuid
+  userId        String @map("user_id") @db.Uuid
+  entitlement   String
+  debitId       String? @unique @map("debit_id") @db.Uuid
+  debtId        String? @unique @map("debt_id") @db.Uuid
+  revokedAt     DateTime @map("revoked_at") @db.Timestamptz(6)
+  restoredAt    DateTime? @map("restored_at") @db.Timestamptz(6)
+  debtCancelled Int @default(0) @map("debt_cancelled")
+  reward        RewardEntitlement @relation(fields: [userId, entitlement], references: [userId, entitlement], onDelete: NoAction, onUpdate: NoAction)
+  debit         PointsTransaction? @relation(fields: [debitId], references: [id], onDelete: NoAction, onUpdate: NoAction)
+  debt          PointDebt? @relation(fields: [debtId], references: [id], onDelete: NoAction, onUpdate: NoAction)
+
+  @@map("reward_reversals")
 }

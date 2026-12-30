@@ -333,7 +333,10 @@ export class RewardSnapshotService {
       coalesce(bool_or(p.paid_amount IS NULL OR (p.paid_amount>0 AND c.event_id IS NULL)),false) AS uncertain
       FROM purchase_composition_facts p LEFT JOIN session_completion_facts c ON c.session_id=p.session_id
       WHERE p.user_id=${facts.userId}::uuid AND p.purchased_at<${dates.midnight}
-      AND NOT EXISTS (SELECT 1 FROM refund_confirmed_facts r WHERE r.order_id=p.order_id AND r.confirmed_at_utc<${dates.midnight})`;
+      AND NOT EXISTS (SELECT 1 FROM refund_confirmed_facts r WHERE r.order_id=p.order_id
+        AND r.user_id=p.user_id AND r.session_id=p.session_id AND r.purchase_id=p.event_id
+        AND r.paid_amount=p.paid_amount AND (r.currency IS NULL OR r.currency='UAH')
+        AND r.confirmed_at_utc<${dates.midnight})`;
     if (!evidence.valid && evidence.uncertain) throw unavailable();
     return evidence.valid ? dates.day : null;
   }

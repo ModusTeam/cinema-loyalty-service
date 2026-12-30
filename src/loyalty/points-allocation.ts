@@ -1328,7 +1328,7 @@ export class SourceAccounting {
         expired: bigint;
       }[]
     >`
- SELECT e.amount,e.source_id AS "sourceId",coalesce(s.remaining,0) AS remaining,coalesce(s.expired,0)+coalesce(s.extended_expired,0) AS expired
+ SELECT e.amount,e.source_id AS "sourceId",coalesce(s.remaining,0) AS remaining,coalesce(s.expired,0) AS expired
  FROM reward_entitlements e LEFT JOIN point_sources s ON s.user_id=e.user_id AND s.source_id=e.source_id
  WHERE e.user_id=${userId}::uuid AND e.entitlement=${key} AND e.revoked_at IS NULL`;
     if (!grant) return;

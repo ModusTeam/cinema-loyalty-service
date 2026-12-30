@@ -8,6 +8,7 @@
   "license": "UNLICENSED",
   "scripts": {
     "build": "nest build",
+    "check:economy": "bun src/tools/check-economy.ts",
     "demo:replay": "bun src/tools/replay-demo.ts",
     "demo:import-facts": "bun src/tools/import-demo-facts.ts",
     "buf:lint": "bun x --package @bufbuild/buf@1.76.0 buf lint src/proto",
