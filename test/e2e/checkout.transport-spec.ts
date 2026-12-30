@@ -978,85 +978,85 @@ describe('Monolith HTTP → loyalty gRPC/RabbitMQ → achievement delivery', () 
       expect(await response.json()).toMatchObject({
         code: 'Payment.OutcomeUnknown',
       });
+      const unknownState = [
+        {
+          status: OrderStatus.PaymentOutcomeUnknown,
+          ticket_status: TicketStatus.Reserved,
+        },
+      ];
+      expect(await state()).toEqual(unknownState);
+      const cancellation = await fetch(
+        required('E2E_MONOLITH_URL') + `/api/orders/${orderId}/cancel`,
+        {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${token}` },
+          signal: AbortSignal.timeout(5000),
+        },
+      );
+      expect(cancellation.ok).toBe(false);
+      expect(await cancellation.json()).toMatchObject({
+        code: 'Order.InvalidState',
+      });
+      expect(await state()).toEqual(unknownState);
+      expect(await intents(orderId)).toBe(0);
+      expect(
+        (
+          await loyalty.query(
+            'SELECT id FROM points_transactions WHERE order_id=$1',
+            [orderId],
+          )
+        ).rows,
+      ).toEqual([]);
+      expect(await profile()).toEqual(before);
+      await redis.set(
+        `lock:session:{${sessionId}}:${seats[4]}`,
+        userId,
+        'EX',
+        600,
+      );
+      const resale = await fetch(
+        required('E2E_MONOLITH_URL') + '/api/orders/reservations',
+        {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${token}`,
+          },
+          body: JSON.stringify({ sessionId, seatIds: [seats[4]] }),
+          signal: AbortSignal.timeout(5000),
+        },
+      );
+      expect(resale.ok).toBe(false);
+      expect(await resale.json()).toMatchObject({ code: 'Order.SeatsSold' });
+      expect(await state()).toEqual(unknownState);
+      const availability = await fetch(
+        required('E2E_MONOLITH_URL') + `/api/sessions/${sessionId}/seats`,
+        { signal: AbortSignal.timeout(5000) },
+      );
+      expect(availability.ok).toBe(true);
+      const availableSeats: unknown = await availability.json();
+      evidence.push({
+        scenario: 'unknown-payment',
+        orderId,
+        state: unknownState,
+        availability: availableSeats,
+        age: availability.headers.get('age'),
+      });
+      expect(availableSeats).toMatchObject({
+        seats: expect.arrayContaining([
+          expect.objectContaining({
+            id: seats[4],
+            isAvailable: false,
+            isSold: true,
+          }),
+        ]),
+      });
     } finally {
       await monolith.query(
         'DROP TRIGGER IF EXISTS reject_checkout_confirmation ON orders',
       );
       await monolith.query('DROP FUNCTION reject_checkout_confirmation()');
     }
-    const unknownState = [
-      {
-        status: OrderStatus.PaymentOutcomeUnknown,
-        ticket_status: TicketStatus.Reserved,
-      },
-    ];
-    expect(await state()).toEqual(unknownState);
-    const cancellation = await fetch(
-      required('E2E_MONOLITH_URL') + `/api/orders/${orderId}/cancel`,
-      {
-        method: 'POST',
-        headers: { Authorization: `Bearer ${token}` },
-        signal: AbortSignal.timeout(5000),
-      },
-    );
-    expect(cancellation.ok).toBe(false);
-    expect(await cancellation.json()).toMatchObject({
-      code: 'Order.InvalidState',
-    });
-    expect(await state()).toEqual(unknownState);
-    expect(await intents(orderId)).toBe(0);
-    expect(
-      (
-        await loyalty.query(
-          'SELECT id FROM points_transactions WHERE order_id=$1',
-          [orderId],
-        )
-      ).rows,
-    ).toEqual([]);
-    expect(await profile()).toEqual(before);
-    await redis.set(
-      `lock:session:{${sessionId}}:${seats[4]}`,
-      userId,
-      'EX',
-      600,
-    );
-    const resale = await fetch(
-      required('E2E_MONOLITH_URL') + '/api/orders/reservations',
-      {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${token}`,
-        },
-        body: JSON.stringify({ sessionId, seatIds: [seats[4]] }),
-        signal: AbortSignal.timeout(5000),
-      },
-    );
-    expect(resale.ok).toBe(false);
-    expect(await resale.json()).toMatchObject({ code: 'Order.SeatsSold' });
-    expect(await state()).toEqual(unknownState);
-    const availability = await fetch(
-      required('E2E_MONOLITH_URL') + `/api/sessions/${sessionId}/seats`,
-      { signal: AbortSignal.timeout(5000) },
-    );
-    expect(availability.ok).toBe(true);
-    const availableSeats: unknown = await availability.json();
-    evidence.push({
-      scenario: 'unknown-payment',
-      orderId,
-      state: unknownState,
-      availability: availableSeats,
-      age: availability.headers.get('age'),
-    });
-    expect(availableSeats).toMatchObject({
-      seats: expect.arrayContaining([
-        expect.objectContaining({
-          id: seats[4],
-          isAvailable: false,
-          isSold: true,
-        }),
-      ]),
-    });
   });
   it.each([
     EventPatternType.TICKET_PURCHASED,
