@@ -49,6 +49,7 @@ services:
         monolith: ${MONOLITH_REPO}
     ports: ['127.0.0.1::8080']
     environment: &monolith-env
+      CheckoutPolicy__RequireClientConfirmation: "true"
       # The decline fixtures use the non-production simulator control API.
       ASPNETCORE_ENVIRONMENT: Testing
       ASPNETCORE_URLS: http://+:8080
