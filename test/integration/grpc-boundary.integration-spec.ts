@@ -234,6 +234,25 @@ describe('gRPC boundaries with real PostgreSQL', () => {
     expect(await prisma.loyaltyProfile.count()).toBe(0);
     expect(await prisma.pointsTransaction.count()).toBe(0);
   });
+  it('GOLD-08/09/10 grants one competing order and replays only its reservation', async () => {
+    const userId = randomUUID();
+    await prisma.loyaltyProfile.create({ data: { userId, tier: 'GOLD' } });
+    const reserve = (orderId: string) =>
+      lastValueFrom(rpc.useGoldUpgrade({ userId, orderId }, auth));
+    const orders = [randomUUID(), randomUUID()];
+    const results = await Promise.all(orders.map(reserve));
+    expect(results.filter((result) => result.success)).toHaveLength(1);
+    const winner = results.findIndex((result) => result.success);
+    const replay = await Promise.all(orders.map(reserve));
+    expect(replay).toEqual(results);
+    expect(
+      await prisma.goldUpgradeReservation.findMany({
+        where: { userId },
+        select: { orderId: true, releasedAt: true },
+      }),
+    ).toEqual([{ orderId: orders[winner], releasedAt: null }]);
+  });
+
   it('rejects malformed GOLD orderId before reservation writes', async () => {
     const userId = randomUUID();
     await prisma.loyaltyProfile.create({
