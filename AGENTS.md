@@ -56,3 +56,10 @@
 - Use normal sentence case; avoid all-caps status paragraphs, excessive emphasis, unexplained abbreviations, and long lists of unrelated exclusions. Keep necessary identifiers such as GOLD unchanged.
 - Preserve real Markdown newlines and blank lines around headings/lists. With PowerShell, decode `gh --json body` as JSON to obtain one string; do not implicitly cast multiline CLI output arrays to a string. Submit descriptions using `--body-file` and read them back from GitHub to verify formatting.
 - Keep the description current after changes. Report pending or skipped checks honestly; never claim a fresh review or successful CI from an earlier commit.
+
+## Review checks
+
+- Verify both default and enabled modes when changing accounting providers. Keep activation prerequisites and event versions consistent with the Nest configuration and the operator guide.
+- Test replay against actual ledger entries and resulting balances, including partial refunds, restored credits and duplicate events. Check SQL constraints with partially populated rows and NULL values.
+- Preserve applied migrations. Introduce corrective migrations and verify that Prisma models retain all persisted business tables.
+- Verify the latest PR commit and Sonar project key. Record skipped reviews separately. Split large independent changes where practical and review uncovered files manually. Preserve coverage thresholds.
