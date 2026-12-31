@@ -12,6 +12,8 @@ const CATEGORY = {
   SPECIAL: 'SPECIAL',
   STREAK: 'STREAK',
   SECRET: 'SECRET',
+  VIP: 'VIP',
+  BULK: 'BULK',
 } as const satisfies Record<AchievementCategory, AchievementCategory>;
 
 const RARITY = {
@@ -36,6 +38,8 @@ export const GrpcToCategory: Record<number, AchievementCategory> = {
   5: CATEGORY.SPECIAL,
   6: CATEGORY.STREAK,
   7: CATEGORY.SECRET,
+  8: CATEGORY.VIP,
+  9: CATEGORY.BULK,
 };
 
 export const GrpcToRarity: Record<number, AchievementRarity> = {
@@ -60,6 +64,8 @@ export const CategoryToGrpc: Record<AchievementCategory, number> = {
   [CATEGORY.SPECIAL]: 5,
   [CATEGORY.STREAK]: 6,
   [CATEGORY.SECRET]: 7,
+  [CATEGORY.VIP]: 8,
+  [CATEGORY.BULK]: 9,
 };
 
 export const RarityToGrpc: Record<AchievementRarity, number> = {

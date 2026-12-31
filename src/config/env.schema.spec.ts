@@ -5,6 +5,7 @@ import { Test } from '@nestjs/testing';
 import { NestFactory } from '@nestjs/core';
 import appConfig, {
   createRuntimeConfiguration,
+  demoFactsConfig,
   replayConfig,
 } from './app.config';
 import type { RuntimeConfiguration } from './app.config';
@@ -42,6 +43,15 @@ describe('Runtime environment validation', () => {
   afterEach(() => {
     process.env = originalEnv;
     jest.restoreAllMocks();
+  });
+
+  it('requires an explicit demo environment even for a local database', () => {
+    for (const NODE_ENV of [undefined, 'production', 'staging']) {
+      process.env = { ...required, NODE_ENV };
+      expect(demoFactsConfig).toThrow('DEMO_ENVIRONMENT_REQUIRED');
+    }
+    process.env = { ...required, NODE_ENV: 'test' };
+    expect(demoFactsConfig().DATABASE_URL).toBe(required.DATABASE_URL);
   });
 
   it('parses a complete configuration and preserves both distinct RabbitMQ queues', () => {

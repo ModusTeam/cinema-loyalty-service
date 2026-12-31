@@ -1,5 +1,7 @@
+import { addYears, expireLockedBalance } from 'src/loyalty/profile-expiry';
 import { Processor, WorkerHost } from '@nestjs/bullmq';
-import { Logger } from '@nestjs/common';
+import { Logger, Optional } from '@nestjs/common';
+import { SourceAccounting } from 'src/loyalty/points-allocation';
 import { Job } from 'bullmq';
 import type { Achievement } from 'src/generated/prisma/client';
 import { PointsTransactionType } from 'src/loyalty/events/points-transaction-type.enum';
@@ -18,7 +20,10 @@ import { ActionEventSchema } from '../schemas/events.schemas';
 export class AchievementsProcessor extends WorkerHost {
   private readonly logger = new Logger(AchievementsProcessor.name);
 
-  constructor(private readonly prisma: PrismaService) {
+  constructor(
+    private readonly prisma: PrismaService,
+    @Optional() private readonly sources?: SourceAccounting,
+  ) {
     super();
   }
 
@@ -38,6 +43,14 @@ export class AchievementsProcessor extends WorkerHost {
     }
 
     const event = parsed.data;
+    // Target purchase progress is recomputed from facts, never incremented by delayed jobs.
+    if (
+      this.sources &&
+      ['TICKET_PURCHASED', 'BULK_TICKET_PURCHASED', 'VIP_SEAT_BOUGHT'].includes(
+        event.actionType,
+      )
+    )
+      return;
     const { eventId, userId, actionType } = event;
 
     this.logger.log(
@@ -114,101 +127,113 @@ export class AchievementsProcessor extends WorkerHost {
 
     const uniqueProcessId = `${eventId}_${achievement.id}`;
 
-    await withTransactionRetry(this.prisma, async (tx) => {
-      await lockLoyaltyProfile(tx, userId, true);
-      const idempotency = await tx.processedEvent.createMany({
-        data: { eventId: uniqueProcessId },
-        skipDuplicates: true,
-      });
-
-      if (idempotency.count === 0) {
-        const existing = await tx.processedEvent.findUnique({
-          where: { eventId: uniqueProcessId },
+    await withTransactionRetry(
+      this.prisma,
+      async (tx) => {
+        await lockLoyaltyProfile(tx, userId, true);
+        const idempotency = await tx.processedEvent.createMany({
+          data: { eventId: uniqueProcessId },
+          skipDuplicates: true,
         });
-        if (existing?.operation != null)
-          throw new Error(
-            'Idempotency key is already used for a point command',
-          );
-        this.logger.warn(
-          `Event ${uniqueProcessId} already processed. Skipping.`,
-        );
-        return;
-      }
 
-      const achievementRef = {
-        userId_achievementId: { userId, achievementId: achievement.id },
-      };
-
-      const existingUserAchievement = await tx.userAchievement.findUnique({
-        where: achievementRef,
-      });
-
-      if (existingUserAchievement?.isUnlocked) {
-        return;
-      }
-
-      const updatedUserAchievement = existingUserAchievement
-        ? await tx.userAchievement.update({
-            where: { id: existingUserAchievement.id },
-            data: {
-              current: { increment: incrementBy },
-              target: targetCount,
-            },
-          })
-        : await tx.userAchievement.create({
-            data: {
-              userId,
-              achievementId: achievement.id,
-              target: targetCount,
-              current: incrementBy,
-            },
+        if (idempotency.count === 0) {
+          const existing = await tx.processedEvent.findUnique({
+            where: { eventId: uniqueProcessId },
           });
+          if (existing?.operation != null)
+            throw new Error(
+              'Idempotency key is already used for a point command',
+            );
+          this.logger.warn(
+            `Event ${uniqueProcessId} already processed. Skipping.`,
+          );
+          return;
+        }
 
-      if (updatedUserAchievement.current < updatedUserAchievement.target) {
-        return;
-      }
+        const achievementRef = {
+          userId_achievementId: { userId, achievementId: achievement.id },
+        };
 
-      const unlocked = await tx.userAchievement.updateMany({
-        where: {
-          id: updatedUserAchievement.id,
-          isUnlocked: false,
-        },
-        data: {
-          isUnlocked: true,
-          unlockedAt: new Date(),
-        },
-      });
+        const existingUserAchievement = await tx.userAchievement.findUnique({
+          where: achievementRef,
+        });
 
-      if (unlocked.count === 0) return;
+        if (existingUserAchievement?.isUnlocked) {
+          return;
+        }
 
-      if (achievement.rewardPoints <= 0) {
+        const updatedUserAchievement = existingUserAchievement
+          ? await tx.userAchievement.update({
+              where: { id: existingUserAchievement.id },
+              data: {
+                current: { increment: incrementBy },
+                target: targetCount,
+              },
+            })
+          : await tx.userAchievement.create({
+              data: {
+                userId,
+                achievementId: achievement.id,
+                target: targetCount,
+                current: incrementBy,
+              },
+            });
+
+        if (updatedUserAchievement.current < updatedUserAchievement.target) {
+          return;
+        }
+
+        const unlocked = await tx.userAchievement.updateMany({
+          where: {
+            id: updatedUserAchievement.id,
+            isUnlocked: false,
+          },
+          data: {
+            isUnlocked: true,
+            unlockedAt: new Date(),
+          },
+        });
+
+        if (unlocked.count === 0) return;
+
+        if (achievement.rewardPoints <= 0) {
+          this.logger.log(
+            `User ${userId} unlocked achievement "${achievement.code}"`,
+          );
+          return;
+        }
+
+        const profile = await tx.loyaltyProfile.findUniqueOrThrow({
+          where: { userId },
+        });
+        const now = new Date();
+        const at = await this.sources?.settle(tx, userId);
+        if (!at) await expireLockedBalance(tx, profile, now);
+        const updatedProfile = await tx.loyaltyProfile.update({
+          where: { userId },
+          data: {
+            balance: { increment: achievement.rewardPoints },
+            balanceExpiresAt: addYears(now, 1),
+            lifetimePoints: { increment: achievement.rewardPoints },
+          },
+        });
+
+        const credit = await tx.pointsTransaction.create({
+          data: {
+            userId,
+            points: achievement.rewardPoints,
+            type: PointsTransactionType.EARN_ACHIEVEMENT,
+            description: `Unlocked achievement: ${achievement.name}`,
+            balanceAfter: updatedProfile.balance,
+          },
+        });
+
+        if (this.sources && at) await this.sources.record(tx, credit, at);
         this.logger.log(
-          `User ${userId} unlocked achievement "${achievement.code}"`,
+          `User ${userId} unlocked achievement "${achievement.code}" (+${achievement.rewardPoints} pts)`,
         );
-        return;
-      }
-
-      const updatedProfile = await tx.loyaltyProfile.update({
-        where: { userId },
-        data: {
-          balance: { increment: achievement.rewardPoints },
-          lifetimePoints: { increment: achievement.rewardPoints },
-        },
-      });
-
-      await tx.pointsTransaction.create({
-        data: {
-          userId,
-          points: achievement.rewardPoints,
-          type: PointsTransactionType.EARN_ACHIEVEMENT,
-          description: `Unlocked achievement: ${achievement.name}`,
-          balanceAfter: updatedProfile.balance,
-        },
-      });
-
-      this.logger.log(
-        `User ${userId} unlocked achievement "${achievement.code}" (+${achievement.rewardPoints} pts)`,
-      );
-    });
+      },
+      this.sources?.transactionOptions,
+    );
   }
 }

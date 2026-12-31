@@ -114,6 +114,32 @@ async function waitForReader() {
   }
   throw new Error('Availability reader did not wait for the profile lock');
 }
+it.each([0, 1, 24, 25, 26, 49, 50, 74, 75, 100, 500, 1000])(
+  'S9 spendable balance %i',
+  async (amount) => {
+    if (amount) await source(amount);
+    expect((await summary()).spendable).toBe(BigInt(amount));
+  },
+);
+it('S10 excludes all six expiring buckets at their deadlines even with the worker stopped', async () => {
+  const buckets = [
+    [1, 40, 260],
+    [3, 35, 225],
+    [7, 50, 175],
+    [14, 25, 150],
+    [30, 70, 80],
+    [90, 80, 0],
+  ];
+  const deadline = (days: number) =>
+    new Date(beforeExpiry.getTime() + days * 86400000);
+  for (const [days, points] of buckets) await source(points, deadline(days));
+  for (const [days, points, left] of buckets) {
+    await at(new Date(deadline(days).getTime() - 1));
+    expect((await summary()).spendable).toBe(BigInt(left + points));
+    await at(deadline(days));
+    expect((await summary()).spendable).toBe(BigInt(left));
+  }
+});
 it('returns zero totals without deriving source funding from legacy balance', async () => {
   expect(await summary()).toEqual({
     decisionAt: beforeExpiry,

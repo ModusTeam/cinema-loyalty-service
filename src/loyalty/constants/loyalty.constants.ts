@@ -98,6 +98,9 @@ export const ERROR_MESSAGES = {
     'Idempotency key is already used for a different request',
   LEGACY_IDEMPOTENCY:
     'Idempotency key belongs to a legacy or different event; reconciliation required',
+  DEBIT_CLOSED: 'Checkout debit was closed without deducting points',
+  DEBIT_UNRESOLVED:
+    'Checkout debit status is unresolved and requires reconciliation',
 } as const;
 
 export const TRANSACTION_DESCRIPTIONS = {

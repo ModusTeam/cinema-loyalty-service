@@ -2,6 +2,15 @@ import { afterAll, beforeAll, describe, expect, it } from '@jest/globals';
 import { createHmac, randomUUID } from 'node:crypto';
 import { writeFileSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
+import { ConfigService } from '@nestjs/config';
+import { PrismaService } from 'src/prisma/prisma.service';
+import { LoyaltyExpirationService } from 'src/loyalty/loyalty-expiration.service';
+import {
+  SourceAccounting,
+  issuePointsSource,
+  debitCheckoutPoints,
+} from 'src/loyalty/points-allocation';
+import { z } from 'zod';
 import { Pool } from 'pg';
 import Redis from 'ioredis';
 import { connect } from 'amqplib';
@@ -60,6 +69,7 @@ describe('Monolith HTTP → loyalty gRPC/RabbitMQ → achievement delivery', () 
     )
       throw new Error('Invalid Compose arguments');
     const result = spawnSync('docker', [...parsed, ...args], {
+      env: { ...process.env, E2E_TARGET_ECONOMY: 'true' },
       stdio: 'inherit',
     });
     if (result.status !== 0)
@@ -137,8 +147,8 @@ describe('Monolith HTTP → loyalty gRPC/RabbitMQ → achievement delivery', () 
       [randomUUID(), pricingId, premiumSeatTypeId],
     );
     await monolith.query(
-      `INSERT INTO sessions (id, hall_id, movie_id, pricing_id, start_time, end_time, status, event_type, is_loyalty_payment_allowed)
-      VALUES ($1, $2, $3, $4, NOW() + interval '2 days', NOW() + interval '2 days 2 hours', 1, 'STANDARD', true)`,
+      `INSERT INTO sessions (id, hall_id, movie_id, pricing_id, start_time, end_time, occupancy_end_time, status, event_type, is_loyalty_payment_allowed)
+      VALUES ($1, $2, $3, $4, NOW() + interval '2 days', NOW() + interval '2 days 2 hours', NOW() + interval '2 days 2 hours 15 minutes', 1, 'STANDARD', true)`,
       [sessionId, hallId, movieId, pricingId],
     );
     for (const [index, seat] of seats.entries()) {
@@ -148,7 +158,7 @@ describe('Monolith HTTP → loyalty gRPC/RabbitMQ → achievement delivery', () 
       );
     }
     await loyalty.query(
-      `INSERT INTO loyalty_profiles (id, user_id, balance, updated_at) VALUES ($1, $2, 500, NOW())`,
+      `INSERT INTO loyalty_profiles (id, user_id, balance, balance_expires_at, updated_at) VALUES ($1, $2, 500, NOW() + interval '1 year', NOW())`,
       [randomUUID(), userId],
     );
     await loyalty.query(
@@ -163,12 +173,36 @@ describe('Monolith HTTP → loyalty gRPC/RabbitMQ → achievement delivery', () 
         }),
       ],
     );
+    token = localToken(userId, 'User');
+  });
+
+  async function prepareDemoPaymentDecline(
+    declineReasonCode = 'INSUFFICIENT_FUNDS',
+  ): Promise<void> {
+    const adminJwt = localToken(randomUUID(), 'Admin');
+    const res = await fetch(
+      required('E2E_MONOLITH_URL') + '/demo/payments/control/prepare',
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${adminJwt}`,
+        },
+        body: JSON.stringify({ behavior: 'Decline', declineReasonCode }),
+        signal: AbortSignal.timeout(10000),
+      },
+    );
+    expect(res.ok).toBe(true);
+  }
+
+  function localToken(subject: string, role?: string): string {
     const header = Buffer.from(
       JSON.stringify({ alg: 'HS256', typ: 'JWT' }),
     ).toString('base64url');
     const payload = Buffer.from(
       JSON.stringify({
-        sub: userId,
+        sub: subject,
+        role,
         iss: 'loyalty-e2e',
         aud: 'loyalty-e2e',
         exp: Math.floor(Date.now() / 1000) + 1800,
@@ -180,7 +214,119 @@ describe('Monolith HTTP → loyalty gRPC/RabbitMQ → achievement delivery', () 
     )
       .update(`${header}.${payload}`)
       .digest('base64url');
-    token = `${header}.${payload}.${signature}`;
+    return `${header}.${payload}.${signature}`;
+  }
+
+  it('uses an admin balance tier as a Platform search filter', async () => {
+    const url = required('E2E_MONOLITH_URL') + '/api/admin/loyalty/users';
+    const headers = {
+      Authorization: 'Bearer ' + localToken(randomUUID(), 'Admin'),
+    };
+    const customer = await fetch(url, {
+      headers: { Authorization: 'Bearer ' + token },
+    });
+    expect(customer.status).toBe(403);
+    const balance = await fetch(url + '/' + userId + '/balance', { headers });
+    expect(balance.status).toBe(200);
+    const body: unknown = await balance.json();
+    expect(body).toMatchObject({ tier: 'BRONZE' });
+    if (
+      !body ||
+      typeof body !== 'object' ||
+      !('tier' in body) ||
+      typeof body.tier !== 'string'
+    )
+      throw new Error('Missing tier');
+    const users = await fetch(url + '?tier=' + body.tier.toLowerCase(), {
+      headers,
+    });
+    expect(users.status).toBe(200);
+    expect(await users.json()).toMatchObject({
+      profiles: expect.arrayContaining([
+        expect.objectContaining({ userId, tier: body.tier }),
+      ]),
+    });
+    expect((await fetch(url + '?tier=BASE', { headers })).status).toBe(400);
+  });
+
+  it('replays admin point adjustments by Idempotency-Key and rejects parameter conflicts with 409', async () => {
+    const targetUserId = randomUUID();
+    const otherUserId = randomUUID();
+    await loyalty.query(
+      `INSERT INTO loyalty_profiles (id, user_id, balance, balance_expires_at, updated_at) VALUES ($1, $2, 100, NOW() + interval '1 year', NOW())`,
+      [randomUUID(), targetUserId],
+    );
+    const adminA = localToken(randomUUID(), 'Admin');
+    const adminB = localToken(randomUUID(), 'Admin');
+    const modifyUrl =
+      required('E2E_MONOLITH_URL') + '/api/admin/loyalty/modify-points';
+    const key1 = 'admin-adj-' + randomUUID();
+    const key2 = 'admin-adj-' + randomUUID();
+    const send = (
+      authToken: string,
+      body: { userId: string; points: number; reason: string },
+      idempotencyKey?: string,
+    ) =>
+      fetch(modifyUrl, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: 'Bearer ' + authToken,
+          ...(idempotencyKey ? { 'Idempotency-Key': idempotencyKey } : {}),
+        },
+        body: JSON.stringify(body),
+      });
+
+    const basePayload = {
+      userId: targetUserId,
+      points: 25,
+      reason: 'Service recovery bonus',
+    };
+    const [r1, r2] = await Promise.all([
+      send(adminA, basePayload, key1),
+      send(adminA, basePayload, key1),
+    ]);
+    expect(r1.status).toBe(200);
+    expect(r2.status).toBe(200);
+    const b1: unknown = await r1.json();
+    const b2: unknown = await r2.json();
+    expect(b1).toMatchObject({
+      userId: targetUserId,
+      balance: 125,
+      success: true,
+    });
+    expect(b2).toEqual(b1);
+
+    const rNext = await send(adminA, basePayload, key2);
+    expect(rNext.status).toBe(200);
+    expect(await rNext.json()).toMatchObject({ balance: 150, success: true });
+
+    const rReplay = await send(adminA, basePayload, key1);
+    expect(rReplay.status).toBe(200);
+    expect(await rReplay.json()).toEqual(b1);
+
+    const conflicts = await Promise.all([
+      send(adminA, { ...basePayload, points: 26 }, key1),
+      send(adminA, { ...basePayload, reason: 'Different reason text' }, key1),
+      send(adminA, { ...basePayload, userId: otherUserId }, key1),
+      send(adminB, basePayload, key1),
+    ]);
+    for (const conflict of conflicts) {
+      expect(conflict.status).toBe(409);
+      expect(await conflict.json()).toMatchObject({
+        code: 'AdminLoyalty.IdempotencyConflict',
+      });
+    }
+
+    const legacy = await send(adminA, {
+      userId: targetUserId,
+      points: 10,
+      reason: 'Legacy unkeyed adjustment',
+    });
+    expect(legacy.status).toBe(400);
+    expect(await legacy.json()).toMatchObject({
+      code: 'Idempotency.KeyRequired',
+    });
   });
 
   afterAll(async () => {
@@ -193,32 +339,111 @@ describe('Monolith HTTP → loyalty gRPC/RabbitMQ → achievement delivery', () 
     );
   });
 
+  function postOrder(
+    path: string,
+    body: object,
+    key?: string,
+  ): Promise<Response> {
+    return fetch(required('E2E_MONOLITH_URL') + '/api/orders' + path, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${token}`,
+        ...(key ? { 'Idempotency-Key': key } : {}),
+      },
+      body: JSON.stringify(body),
+      signal: AbortSignal.timeout(20000),
+    });
+  }
+
+  it('requires keys and confirmed quotes before processing orders', async () => {
+    const seatsRequest = { sessionId, seatIds: [seats[0]] };
+    const reservation = await postOrder('/reservations', seatsRequest);
+    expect(reservation.status).toBe(400);
+    expect(await reservation.json()).toMatchObject({
+      code: 'Idempotency.KeyRequired',
+    });
+    for (const path of ['', `/${randomUUID()}/checkout`]) {
+      const request = { ...seatsRequest, paymentToken: 'local-success-token' };
+      const missingKey = await postOrder(path, {
+        ...request,
+        quoteId: randomUUID(),
+      });
+      expect(missingKey.status).toBe(400);
+      expect(await missingKey.json()).toMatchObject({
+        code: 'Idempotency.KeyRequired',
+      });
+      const unconfirmed = await postOrder(path, request, randomUUID());
+      expect(unconfirmed.status).toBe(400);
+      expect(await unconfirmed.json()).toMatchObject({
+        code: 'Order.QuoteIdRequired',
+      });
+    }
+  });
+
+  async function confirmedCheckout(
+    seat: string,
+    useLoyaltyPoints: boolean,
+    applyGoldUpgrade: boolean,
+    orderId?: string,
+  ) {
+    const options = { useLoyaltyPoints, applyGoldUpgrade };
+    const selection = { sessionId, seatIds: [seat] };
+    const preview = await postOrder('/checkout-preview', {
+      ...selection,
+      ...options,
+      orderId,
+    });
+    const body: unknown = await preview.json();
+    if (
+      !preview.ok ||
+      !body ||
+      typeof body !== 'object' ||
+      !('quoteId' in body) ||
+      typeof body.quoteId !== 'string'
+    )
+      throw new Error(
+        `Checkout preview HTTP ${preview.status}: ${JSON.stringify(body)}`,
+      );
+    return {
+      ...(orderId ? {} : selection),
+      ...options,
+      quoteId: body.quoteId,
+      paymentToken: 'local-success-token',
+    };
+  }
+
   async function checkout(
     seat: string,
     useLoyaltyPoints: boolean,
     applyGoldUpgrade = false,
   ): Promise<string> {
     await redis.set(`lock:session:{${sessionId}}:${seat}`, userId, 'EX', 600);
-    const response = await fetch(required('E2E_MONOLITH_URL') + '/api/orders', {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${token}`,
-      },
-      body: JSON.stringify({
-        sessionId,
-        seatIds: [seat],
-        paymentToken: 'local-success-token',
-        useLoyaltyPoints,
-        applyGoldUpgrade,
-      }),
-      signal: AbortSignal.timeout(20000),
-    });
+    const request = await confirmedCheckout(
+      seat,
+      useLoyaltyPoints,
+      applyGoldUpgrade,
+    );
+    const key = randomUUID();
+    const response = await postOrder('', request, key);
     const body: unknown = await response.json();
     if (!response.ok || typeof body !== 'string')
       throw new Error(
         `Checkout HTTP ${response.status}: ${JSON.stringify(body)}`,
       );
+    const replay = await postOrder('', request, key);
+    expect(replay.status).toBe(200);
+    expect(await replay.json()).toBe(body);
+    for (const changed of [
+      { quoteId: randomUUID() },
+      { useLoyaltyPoints: !useLoyaltyPoints },
+    ]) {
+      const conflict = await postOrder('', { ...request, ...changed }, key);
+      expect(conflict.status).toBe(409);
+      expect(await conflict.json()).toMatchObject({
+        code: 'Order.IdempotencyConflict',
+      });
+    }
     await eventually(
       async () =>
         (
@@ -229,6 +454,13 @@ describe('Monolith HTTP → loyalty gRPC/RabbitMQ → achievement delivery', () 
         ).rowCount === 1,
       'TicketPurchased committed',
     );
+    const composition = await loyalty.query(
+      'SELECT session_id, ticket_count FROM purchase_composition_facts WHERE order_id = $1 AND user_id = $2',
+      [body, userId],
+    );
+    expect(composition.rows).toEqual([
+      { session_id: sessionId, ticket_count: 1 },
+    ]);
     return body;
   }
 
@@ -373,21 +605,14 @@ describe('Monolith HTTP → loyalty gRPC/RabbitMQ → achievement delivery', () 
       'EX',
       600,
     );
-    const response = await fetch(required('E2E_MONOLITH_URL') + '/api/orders', {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${token}`,
-      },
-      body: JSON.stringify({
-        sessionId,
-        seatIds: [seats[2]],
-        paymentToken: 'test_fail_token',
-        useLoyaltyPoints: true,
-        applyGoldUpgrade: false,
-      }),
-      signal: AbortSignal.timeout(20000),
-    });
+    await prepareDemoPaymentDecline('INSUFFICIENT_FUNDS');
+    const request = await confirmedCheckout(seats[2], true, false);
+    const key = randomUUID();
+    const response = await postOrder(
+      '',
+      { ...request, paymentToken: 'demo_opaque_token' },
+      key,
+    );
     expect(response.ok).toBe(false);
     await response.text();
     const compensation = await loyalty.query<{
@@ -407,7 +632,7 @@ describe('Monolith HTTP → loyalty gRPC/RabbitMQ → achievement delivery', () 
     expect(await intents(compensation.rows[0].order_id)).toBe(0);
   });
 
-  it('does not duplicate progress or reward after TicketPurchased redelivery', async () => {
+  it('quarantines changed purchase facts after Platform checkout without repeating rewards', async () => {
     expect(firstOrder).toBeDefined();
     const profileBefore = await profile();
     const ledgerBefore = (
@@ -467,8 +692,8 @@ describe('Monolith HTTP → loyalty gRPC/RabbitMQ → achievement delivery', () 
               totalAmount: 400,
               ticketAmount: 400,
               foodAmount: 0,
-              paidAmount: 200,
-              pointsUsed: 200,
+              paidAmount: 201,
+              pointsUsed: 199,
               eventType: 'STANDARD',
               purchasedAt: new Date().toISOString(),
             },
@@ -481,6 +706,13 @@ describe('Monolith HTTP → loyalty gRPC/RabbitMQ → achievement delivery', () 
         const state = await queueState();
         return state.ack > original.ack && state.messages === 0;
       }, 'RabbitMQ redelivery acknowledged');
+      const conflicts = await loyalty.query(
+        `SELECT id FROM inbound_deliveries
+         WHERE operation = 'TicketPurchased'
+           AND error_code = 'PURCHASE_IDEMPOTENCY_CONFLICT'
+           AND quarantined_at IS NOT NULL`,
+      );
+      expect(conflicts.rowCount).toBe(1);
       expect(
         (
           await loyalty.query(
@@ -524,21 +756,14 @@ describe('Monolith HTTP → loyalty gRPC/RabbitMQ → achievement delivery', () 
       'EX',
       600,
     );
-    const response = await fetch(required('E2E_MONOLITH_URL') + '/api/orders', {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${token}`,
-      },
-      body: JSON.stringify({
-        sessionId,
-        seatIds: [seats[3]],
-        paymentToken: 'test_fail_token',
-        useLoyaltyPoints: false,
-        applyGoldUpgrade: true,
-      }),
-      signal: AbortSignal.timeout(20000),
-    });
+    await prepareDemoPaymentDecline('CARD_DECLINED');
+    const request = await confirmedCheckout(seats[3], false, true);
+    const key = randomUUID();
+    const response = await postOrder(
+      '',
+      { ...request, paymentToken: 'demo_opaque_token' },
+      key,
+    );
     expect(response.ok).toBe(false);
     const failureBody: unknown = await response.json();
     expect(failureBody).toMatchObject({ code: 'Payment.Failed' });
@@ -698,6 +923,16 @@ describe('Monolith HTTP → loyalty gRPC/RabbitMQ → achievement delivery', () 
       },
     );
     expect(response.ok).toBe(true);
+    await eventually(
+      async () =>
+        (
+          await loyalty.query(
+            'SELECT order_id FROM refund_confirmed_facts WHERE order_id = $1 AND user_id = $2 AND session_id = $3',
+            [paidGoldOrder, userId, sessionId],
+          )
+        ).rowCount === 1,
+      'RefundConfirmed persisted once in Loyalty',
+    );
     const refunded = await monolith.query<{
       status: number;
       ticket_status: number;
@@ -734,18 +969,19 @@ describe('Monolith HTTP → loyalty gRPC/RabbitMQ → achievement delivery', () 
       'EX',
       600,
     );
-    const reservation = await fetch(
-      required('E2E_MONOLITH_URL') + '/api/orders/reservations',
-      {
+    const requestId = randomUUID();
+    const reserve = (seat: string) =>
+      fetch(required('E2E_MONOLITH_URL') + '/api/orders/reservations', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
           Authorization: `Bearer ${token}`,
+          'Idempotency-Key': requestId,
         },
-        body: JSON.stringify({ sessionId, seatIds: [seats[4]] }),
+        body: JSON.stringify({ sessionId, seatIds: [seat] }),
         signal: AbortSignal.timeout(20000),
-      },
-    );
+      });
+    const reservation = await reserve(seats[4]);
     expect(reservation.ok).toBe(true);
     const reserved: unknown = await reservation.json();
     expect(reserved).toMatchObject({ totalAmount: 400, status: 'Pending' });
@@ -758,6 +994,15 @@ describe('Monolith HTTP → loyalty gRPC/RabbitMQ → achievement delivery', () 
     )
       throw new Error('Reservation did not return an order ID');
     const orderId = reserved.id;
+    await redis.del(`lock:session:{${sessionId}}:${seats[4]}`);
+    const replay = await reserve(seats[4]);
+    expect(replay.ok).toBe(true);
+    expect(await replay.json()).toEqual(reserved);
+    const conflict = await reserve(seats[3]);
+    expect(conflict.status).toBe(409);
+    expect(await conflict.json()).toMatchObject({
+      code: 'Order.IdempotencyConflict',
+    });
     const state = async () =>
       (
         await monolith.query<{ status: number; ticket_status: number }>(
@@ -778,25 +1023,81 @@ describe('Monolith HTTP → loyalty gRPC/RabbitMQ → achievement delivery', () 
       await monolith.query(
         `CREATE TRIGGER reject_checkout_confirmation BEFORE UPDATE OF status ON orders FOR EACH ROW WHEN (NEW.id='${orderId}'::uuid AND NEW.status=${OrderStatus.Paid}) EXECUTE FUNCTION reject_checkout_confirmation()`,
       );
-      const response = await fetch(
-        required('E2E_MONOLITH_URL') + `/api/orders/${orderId}/checkout`,
-        {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            Authorization: `Bearer ${token}`,
-          },
-          body: JSON.stringify({
-            paymentToken: 'local-success-token',
-            useLoyaltyPoints: false,
-            applyGoldUpgrade: false,
-          }),
-          signal: AbortSignal.timeout(20000),
-        },
+      const request = await confirmedCheckout(seats[4], false, false, orderId);
+      const response = await postOrder(
+        `/${orderId}/checkout`,
+        request,
+        randomUUID(),
       );
       expect(response.ok).toBe(false);
       expect(await response.json()).toMatchObject({
         code: 'Payment.OutcomeUnknown',
+      });
+      const unknownState = [
+        {
+          status: OrderStatus.PaymentOutcomeUnknown,
+          ticket_status: TicketStatus.Reserved,
+        },
+      ];
+      expect(await state()).toEqual(unknownState);
+      const cancellation = await fetch(
+        required('E2E_MONOLITH_URL') + `/api/orders/${orderId}/cancel`,
+        {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${token}` },
+          signal: AbortSignal.timeout(5000),
+        },
+      );
+      expect(cancellation.ok).toBe(false);
+      expect(await cancellation.json()).toMatchObject({
+        code: 'Order.InvalidState',
+      });
+      expect(await state()).toEqual(unknownState);
+      expect(await intents(orderId)).toBe(0);
+      expect(
+        (
+          await loyalty.query(
+            'SELECT id FROM points_transactions WHERE order_id=$1',
+            [orderId],
+          )
+        ).rows,
+      ).toEqual([]);
+      expect(await profile()).toEqual(before);
+      await redis.set(
+        `lock:session:{${sessionId}}:${seats[4]}`,
+        userId,
+        'EX',
+        600,
+      );
+      const resale = await postOrder(
+        '/reservations',
+        { sessionId, seatIds: [seats[4]] },
+        randomUUID(),
+      );
+      expect(resale.ok).toBe(false);
+      expect(await resale.json()).toMatchObject({ code: 'Order.SeatsSold' });
+      expect(await state()).toEqual(unknownState);
+      const availability = await fetch(
+        required('E2E_MONOLITH_URL') + `/api/sessions/${sessionId}/seats`,
+        { signal: AbortSignal.timeout(5000) },
+      );
+      expect(availability.ok).toBe(true);
+      const availableSeats: unknown = await availability.json();
+      evidence.push({
+        scenario: 'unknown-payment',
+        orderId,
+        state: unknownState,
+        availability: availableSeats,
+        age: availability.headers.get('age'),
+      });
+      expect(availableSeats).toMatchObject({
+        seats: expect.arrayContaining([
+          expect.objectContaining({
+            id: seats[4],
+            isAvailable: false,
+            isSold: true,
+          }),
+        ]),
       });
     } finally {
       await monolith.query(
@@ -804,79 +1105,6 @@ describe('Monolith HTTP → loyalty gRPC/RabbitMQ → achievement delivery', () 
       );
       await monolith.query('DROP FUNCTION reject_checkout_confirmation()');
     }
-    const unknownState = [
-      {
-        status: OrderStatus.PaymentOutcomeUnknown,
-        ticket_status: TicketStatus.Reserved,
-      },
-    ];
-    expect(await state()).toEqual(unknownState);
-    const cancellation = await fetch(
-      required('E2E_MONOLITH_URL') + `/api/orders/${orderId}/cancel`,
-      {
-        method: 'POST',
-        headers: { Authorization: `Bearer ${token}` },
-        signal: AbortSignal.timeout(5000),
-      },
-    );
-    expect(cancellation.ok).toBe(false);
-    expect(await cancellation.json()).toMatchObject({
-      code: 'Order.InvalidState',
-    });
-    expect(await state()).toEqual(unknownState);
-    expect(await intents(orderId)).toBe(0);
-    expect(
-      (
-        await loyalty.query(
-          'SELECT id FROM points_transactions WHERE order_id=$1',
-          [orderId],
-        )
-      ).rows,
-    ).toEqual([]);
-    expect(await profile()).toEqual(before);
-    await redis.set(
-      `lock:session:{${sessionId}}:${seats[4]}`,
-      userId,
-      'EX',
-      600,
-    );
-    const resale = await fetch(
-      required('E2E_MONOLITH_URL') + '/api/orders/reservations',
-      {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${token}`,
-        },
-        body: JSON.stringify({ sessionId, seatIds: [seats[4]] }),
-        signal: AbortSignal.timeout(5000),
-      },
-    );
-    expect(resale.ok).toBe(false);
-    expect(await resale.json()).toMatchObject({ code: 'Order.SeatsSold' });
-    expect(await state()).toEqual(unknownState);
-    const availability = await fetch(
-      required('E2E_MONOLITH_URL') + `/api/sessions/${sessionId}/seats`,
-      { signal: AbortSignal.timeout(5000) },
-    );
-    expect(availability.ok).toBe(true);
-    const availableSeats: unknown = await availability.json();
-    evidence.push({
-      scenario: 'unknown-payment',
-      orderId,
-      state: unknownState,
-      availability: availableSeats,
-      age: availability.headers.get('age'),
-    });
-    expect(availableSeats).toMatchObject({
-      seats: expect.arrayContaining([
-        expect.objectContaining({
-          id: seats[4],
-          isAvailable: false,
-          isSold: true,
-        }),
-      ]),
-    });
   });
   it.each([
     EventPatternType.TICKET_PURCHASED,
@@ -1110,4 +1338,179 @@ describe('Monolith HTTP → loyalty gRPC/RabbitMQ → achievement delivery', () 
       }
     },
   );
+  // The legacy checkout fixtures have balances without sources. Switch only after they finish.
+  describe('S14 source accounting', () => {
+    beforeAll(() => {
+      compose(
+        'up',
+        '--detach',
+        '--no-deps',
+        '--force-recreate',
+        '--wait',
+        '--wait-timeout',
+        '90',
+        'loyalty-service',
+        'monolith-api',
+      );
+    }, 120000);
+    it.each([false, true])(
+      'S14 checks the next deadline through RabbitMQ and Mailpit, spent=%s',
+      async (spent) => {
+        const recipient = randomUUID();
+        const email = recipient + '@demo.example';
+        const mailbox = required('E2E_MAILPIT_URL') + '/api/v1';
+        await monolith.query(
+          `INSERT INTO "AspNetUsers" (id,email,user_name,first_name,last_name,email_confirmed,phone_number_confirmed,two_factor_enabled,lockout_enabled,access_failed_count)
+      VALUES ($1,$2,$2,'Local','Test',true,false,false,false,0)`,
+          [recipient, email],
+        );
+        const db = new PrismaService(
+          new ConfigService({
+            DATABASE_URL: required('E2E_LOYALTY_DATABASE_URL'),
+          }),
+        );
+        try {
+          const now = Date.now();
+          const expiry = (days: number) => new Date(now + days * 86400000);
+          await db.loyaltyProfile.create({
+            data: {
+              userId: recipient,
+              balance: 300,
+              tier: 'SILVER',
+              balanceExpiresAt: expiry(1),
+            },
+          });
+          await db.$transaction(async (tx) => {
+            for (const [days, amount] of [
+              [1, 40],
+              [3, 35],
+              [7, 50],
+              [14, 25],
+              [30, 70],
+              [90, 80],
+            ]) {
+              const sourceId = randomUUID();
+              await issuePointsSource(tx, {
+                userId: recipient,
+                sourceId,
+                sourceRef: sourceId,
+                amount,
+                issuedAt: new Date(now),
+                originalExpiresAt: expiry(days),
+              });
+            }
+          });
+          const worker = new LoyaltyExpirationService(
+            db,
+            new SourceAccounting(),
+          );
+          if (spent) compose('pause', 'monolith-api');
+          try {
+            await worker.notifyExpiringUsers();
+            await worker.notifyExpiringUsers();
+            if (spent) {
+              const debit = await db.$transaction((tx) =>
+                debitCheckoutPoints(
+                  tx,
+                  {
+                    userId: recipient,
+                    amount: 40,
+                    orderId: randomUUID(),
+                    idempotencyKey: randomUUID(),
+                  },
+                  new SourceAccounting(),
+                ),
+              );
+              expect(debit).toMatchObject({ success: true, balanceAfter: 260 });
+            }
+          } finally {
+            if (spent) compose('unpause', 'monolith-api');
+          }
+          const events = await db.outboxEvent.findMany({
+            where: { aggregateId: recipient, type: 'loyalty.points_expiring' },
+          });
+          expect(events).toHaveLength(1);
+          const inbox = z.object({
+            messages: z.array(
+              z.object({
+                ID: z.string(),
+                To: z.array(z.object({ Address: z.string() })),
+              }),
+            ),
+          });
+          await eventually(
+            async () => {
+              const list = inbox.parse(
+                await (await fetch(mailbox + '/messages')).json(),
+              );
+              const letters = list.messages.filter((m) =>
+                m.To.some((t) => t.Address === email),
+              );
+              if (spent) {
+                const skipped = await monolith.query<{ last_error: string }>(
+                  'SELECT last_error FROM notification_deliveries WHERE user_id=$1 AND notification_id=$2 AND status=4',
+                  [recipient, events[0].id],
+                );
+                if (!skipped.rows.length) return false;
+                expect(skipped.rows).toHaveLength(1);
+                expect(skipped.rows[0].last_error).toBe(
+                  'Expiring points source group changed.',
+                );
+                expect(letters).toHaveLength(0);
+                const profile = await db.loyaltyProfile.findUniqueOrThrow({
+                  where: { userId: recipient },
+                });
+                expect(profile.balance).toBe(260);
+                evidence.push({
+                  stale: {
+                    balance: profile.balance,
+                    skipped: skipped.rows.length,
+                    letters: letters.length,
+                    notificationId: events[0].id,
+                  },
+                });
+                return true;
+              }
+              if (!letters.length) return false;
+              expect(letters).toHaveLength(1);
+              const letter = z
+                .object({ Text: z.string() })
+                .parse(
+                  await (
+                    await fetch(mailbox + '/message/' + letters[0].ID)
+                  ).json(),
+                );
+              expect(letter.Text).toContain('40 бонусних балів');
+              expect(letter.Text).toContain('Local');
+              expect(letter.Text).toContain(
+                'https://cinema.demo.example/sessions',
+              );
+              expect(letter.Text).toContain('Баланс: 300');
+              const deliveries = await monolith.query<{
+                delivered_at_utc: Date | null;
+              }>(
+                'SELECT delivered_at_utc FROM notification_deliveries WHERE user_id=$1 AND notification_id=$2',
+                [recipient, events[0].id],
+              );
+              if (!deliveries.rows[0]?.delivered_at_utc) return false;
+              expect(deliveries.rows).toHaveLength(1);
+              evidence.push({
+                balance: 300,
+                intents: events.length,
+                delivered: deliveries.rows.length,
+                notificationId: events[0].id,
+                mailpitId: letters[0].ID,
+                points: 40,
+              });
+              return true;
+            },
+            'S14 local Mailpit message',
+            45000,
+          );
+        } finally {
+          await db.$disconnect();
+        }
+      },
+    );
+  });
 });

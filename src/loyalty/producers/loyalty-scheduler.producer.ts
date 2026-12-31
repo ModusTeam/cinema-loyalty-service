@@ -38,7 +38,7 @@ export class LoyaltySchedulerProducer implements OnModuleInit {
       LOYALTY_JOBS.ANNUAL_STATS_RESET,
       {},
       {
-        repeat: { pattern: CRON_SCHEDULES.FIRST_OF_JAN_00_05 },
+        repeat: { pattern: CRON_SCHEDULES.FIRST_OF_JAN_00_05, tz: 'UTC' },
         jobId: `${LOYALTY_JOBS.ANNUAL_STATS_RESET}-schedule`,
       },
     );

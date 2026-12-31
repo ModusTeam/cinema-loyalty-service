@@ -1,0 +1,87 @@
+[
+  {
+    "route": "/api/orders/reservations",
+    "key": null,
+    "fields": {
+      "sessionId": "session-a",
+      "seatIds": ["seat-a"]
+    },
+    "status": 400
+  },
+  {
+    "route": "/api/orders",
+    "key": "checkout-a",
+    "fields": {
+      "sessionId": "session-a",
+      "seatIds": ["seat-a"]
+    },
+    "status": 400
+  },
+  {
+    "route": "/api/orders/{id}/checkout",
+    "key": null,
+    "fields": {
+      "quoteId": "quote-a"
+    },
+    "status": 400
+  },
+  {
+    "route": "/api/admin/loyalty/modify-points",
+    "key": null,
+    "fields": {
+      "userId": "customer-a",
+      "points": 10
+    },
+    "status": 400
+  },
+  {
+    "route": "/api/orders/reservations",
+    "key": "reserve-a",
+    "original": {
+      "sessionId": "session-a",
+      "seatIds": ["seat-a"]
+    },
+    "fields": {
+      "sessionId": "session-a",
+      "seatIds": ["seat-b"]
+    },
+    "status": 409
+  },
+  {
+    "route": "/api/orders/{id}/checkout",
+    "key": "checkout-a",
+    "original": {
+      "quoteId": "quote-a"
+    },
+    "fields": {
+      "quoteId": "quote-b"
+    },
+    "status": 409
+  },
+  {
+    "route": "/api/orders",
+    "key": "checkout-b",
+    "original": {
+      "quoteId": "quote-a",
+      "applyGoldUpgrade": false
+    },
+    "fields": {
+      "quoteId": "quote-a",
+      "applyGoldUpgrade": true
+    },
+    "status": 409
+  },
+  {
+    "route": "/api/admin/loyalty/modify-points",
+    "key": "admin-a",
+    "original": {
+      "userId": "customer-a",
+      "points": 10
+    },
+    "fields": {
+      "userId": "customer-a",
+      "points": 20
+    },
+    "status": 409
+  }
+]

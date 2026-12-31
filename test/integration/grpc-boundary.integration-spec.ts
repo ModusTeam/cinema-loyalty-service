@@ -17,6 +17,7 @@ import { createServer } from 'node:net';
 import { randomUUID } from 'node:crypto';
 import { resolve } from 'node:path';
 import { PrismaService } from 'src/prisma/prisma.service';
+import { RewardSnapshotService } from 'src/loyalty/reward-snapshot.service';
 import { LoyaltyController } from 'src/loyalty/loyalty.controller';
 import { LoyaltyService } from 'src/loyalty/loyalty.service';
 import { LoyaltyExpirationService } from 'src/loyalty/loyalty-expiration.service';
@@ -27,7 +28,34 @@ import { AchievementsService } from 'src/achievements/achievements.service';
 import { INJECTION_TOKENS } from 'src/loyalty/constants/loyalty.constants';
 
 type Result = { success: boolean; balanceAfter: number; errorMessage: string };
+type AdminAction = { userId: string; adminId: string; reason: string };
 interface Rpc {
+  getAdminUserBalance(
+    data: { userId: string },
+    metadata: Metadata,
+  ): Observable<{ tier: string }>;
+  getAdminUsers(
+    data: { tierFilter: string },
+    metadata: Metadata,
+  ): Observable<{ profiles: { userId: string; tier: string }[] }>;
+  modifyUserPoints(
+    data: AdminAction & { points: number; operationId?: string },
+    metadata: Metadata,
+  ): Observable<{ tier: string; balance: number }>;
+  resolveCheckoutDebit(
+    data: {
+      userId: string;
+      orderId: string;
+      amount: number;
+      idempotencyKey: string;
+      closeIfAbsent?: boolean;
+    },
+    metadata: Metadata,
+  ): Observable<{ status: number; balanceAfter: number; errorMessage: string }>;
+  grantVipStatus(
+    data: AdminAction,
+    metadata: Metadata,
+  ): Observable<{ newTier: string }>;
   getBalance(
     data: { userId?: string },
     metadata: Metadata,
@@ -80,6 +108,7 @@ describe('gRPC boundaries with real PostgreSQL', () => {
       controllers: [LoyaltyController],
       providers: [
         PrismaService,
+        RewardSnapshotService,
         LoyaltyService,
         LoyaltyExpirationService,
         LoyaltyCalculatorService,
@@ -131,6 +160,72 @@ describe('gRPC boundaries with real PostgreSQL', () => {
     await prisma?.$disconnect();
   });
 
+  it('applies each admin operation once and replays its original result', async () => {
+    const userId = randomUUID();
+    const input = {
+      userId,
+      adminId: randomUUID(),
+      points: 25,
+      reason: 'Service recovery',
+      operationId: randomUUID(),
+    };
+    const modify = (change: Partial<typeof input> = {}) =>
+      lastValueFrom(rpc.modifyUserPoints({ ...input, ...change }, auth));
+    await prisma.loyaltyProfile.create({ data: { userId, balance: 100 } });
+    const results = await Promise.all([modify(), modify()]);
+    expect(results.map((r) => r.balance)).toEqual([125, 125]);
+    expect((await modify({ operationId: randomUUID() })).balance).toBe(150);
+    expect(await modify()).toEqual(results[0]);
+    for (const change of [
+      { points: 26 },
+      { reason: 'Changed' },
+      { adminId: randomUUID() },
+      { userId: randomUUID() },
+    ]) {
+      await expect(modify(change)).rejects.toMatchObject({
+        code: status.ALREADY_EXISTS,
+      });
+    }
+    expect(await prisma.loyaltyProfile.findMany()).toMatchObject([
+      { userId, balance: 150 },
+    ]);
+    expect(await prisma.pointsTransaction.count({ where: { userId } })).toBe(2);
+  });
+
+  it('round-trips admin tier names through the real protobuf loader', async () => {
+    const adminId = randomUUID();
+    for (const tier of ['BRONZE', 'SILVER', 'GOLD'] as const) {
+      const userId = randomUUID();
+      await prisma.loyaltyProfile.create({ data: { userId, tier } });
+      const balance = await lastValueFrom(
+        rpc.getAdminUserBalance({ userId }, auth),
+      );
+      expect(balance.tier).toBe(tier);
+      const list = await lastValueFrom(
+        rpc.getAdminUsers({ tierFilter: balance.tier }, auth),
+      );
+      expect(list.profiles).toMatchObject([{ userId, tier }]);
+      expect(
+        await lastValueFrom(rpc.getBalance({ userId }, auth)),
+      ).toMatchObject({ tier: ['BRONZE', 'SILVER', 'GOLD'].indexOf(tier) + 1 });
+    }
+    const all = await lastValueFrom(
+      rpc.getAdminUsers({ tierFilter: '' }, auth),
+    );
+    expect(all.profiles).toHaveLength(3);
+    const userId = all.profiles.find((p) => p.tier === 'BRONZE')?.userId;
+    if (!userId) throw new Error('Missing bronze user');
+    const input = { userId, adminId, reason: 'Admin tier contract' };
+    expect(
+      await lastValueFrom(rpc.modifyUserPoints({ ...input, points: 5 }, auth)),
+    ).toMatchObject({ tier: 'BRONZE' });
+    expect(await lastValueFrom(rpc.grantVipStatus(input, auth))).toMatchObject({
+      newTier: 'GOLD',
+    });
+    await expect(
+      lastValueFrom(rpc.getAdminUsers({ tierFilter: 'BASE' }, auth)),
+    ).rejects.toMatchObject({ code: status.INVALID_ARGUMENT });
+  });
   it('rejects malformed/missing UUID without creating any profile', async () => {
     for (const request of [{}, { userId: 'PRIVATE_INVALID_UUID' }])
       await expect(
@@ -139,6 +234,25 @@ describe('gRPC boundaries with real PostgreSQL', () => {
     expect(await prisma.loyaltyProfile.count()).toBe(0);
     expect(await prisma.pointsTransaction.count()).toBe(0);
   });
+  it('GOLD-08/09/10 grants one competing order and replays only its reservation', async () => {
+    const userId = randomUUID();
+    await prisma.loyaltyProfile.create({ data: { userId, tier: 'GOLD' } });
+    const reserve = (orderId: string) =>
+      lastValueFrom(rpc.useGoldUpgrade({ userId, orderId }, auth));
+    const orders = [randomUUID(), randomUUID()];
+    const results = await Promise.all(orders.map(reserve));
+    expect(results.filter((result) => result.success)).toHaveLength(1);
+    const winner = results.findIndex((result) => result.success);
+    const replay = await Promise.all(orders.map(reserve));
+    expect(replay).toEqual(results);
+    expect(
+      await prisma.goldUpgradeReservation.findMany({
+        where: { userId },
+        select: { orderId: true, releasedAt: true },
+      }),
+    ).toEqual([{ orderId: orders[winner], releasedAt: null }]);
+  });
+
   it('rejects malformed GOLD orderId before reservation writes', async () => {
     const userId = randomUUID();
     await prisma.loyaltyProfile.create({
@@ -187,7 +301,13 @@ describe('gRPC boundaries with real PostgreSQL', () => {
   });
   it('preserves the existing invalid point-command business response and successful debit/refund replay', async () => {
     const userId = randomUUID();
-    await prisma.loyaltyProfile.create({ data: { userId, balance: 100 } });
+    await prisma.loyaltyProfile.create({
+      data: {
+        userId,
+        balance: 100,
+        balanceExpiresAt: new Date('2090-01-01T00:00:00Z'),
+      },
+    });
     const command = {
       userId,
       orderId: randomUUID(),
@@ -207,6 +327,26 @@ describe('gRPC boundaries with real PostgreSQL', () => {
         lastValueFrom(rpc.refundPoints(refund, auth)),
       ).resolves.toMatchObject({ success: true, balanceAfter: 100 });
     expect(await prisma.pointsTransaction.count()).toBe(2);
+    expect(
+      await lastValueFrom(
+        rpc.resolveCheckoutDebit({ ...command, closeIfAbsent: true }, auth),
+      ),
+    ).toMatchObject({ status: 1, balanceAfter: 20 });
+    const absent = {
+      userId,
+      orderId: randomUUID(),
+      amount: 80,
+      idempotencyKey: randomUUID(),
+    };
+    expect(
+      await lastValueFrom(
+        rpc.resolveCheckoutDebit({ ...absent, closeIfAbsent: true }, auth),
+      ),
+    ).toMatchObject({ status: 2, balanceAfter: 0 });
+    expect(await lastValueFrom(rpc.deductPoints(absent, auth))).toMatchObject({
+      success: false,
+      balanceAfter: 0,
+    });
   });
   it('returns safe INTERNAL on a real database exception without partial writes', async () => {
     await prisma.$executeRawUnsafe(

@@ -21,12 +21,43 @@ export interface GetFullProfileResponse {
   yearVisits: number;
   tierExpiresAt: string;
   balanceExpiresAt: string;
+  expiringPoints?: number;
+  expirySourceKey?: string;
+  birthdayGiftStatus?: string;
+  birthdayRemaining?: number;
   isBirthdayWeek: boolean;
   goldUpgradeAvailable: boolean;
+  goldUpgradeStatusReason: string;
+  goldUpgradeOrderId: string;
+  previousMonthPendingGoldOrderIds: string[];
+}
+
+export interface CompensateGoldLossResponse {
+  compensationId: string;
+  userId: string;
+  orderId: string;
+  points: number;
+  balance: number;
+  tier: string;
+  success: boolean;
 }
 
 export interface DeductPointsResponse {
   success: boolean;
+  balanceAfter: number;
+  errorMessage?: string;
+}
+
+export enum GrpcCheckoutDebitResolutionStatus {
+  UNSPECIFIED = 0,
+  APPLIED = 1,
+  CLOSED_WITHOUT_DEBIT = 2,
+  UNRESOLVED = 3,
+  CONFLICT = 4,
+}
+
+export interface ResolveCheckoutDebitResponse {
+  status: GrpcCheckoutDebitResolutionStatus;
   balanceAfter: number;
   errorMessage?: string;
 }

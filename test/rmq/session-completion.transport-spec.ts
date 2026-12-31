@@ -7,6 +7,7 @@ import {
   expect,
   it,
 } from '@jest/globals';
+import { RewardSnapshotService } from 'src/loyalty/reward-snapshot.service';
 import { ConfigService } from '@nestjs/config';
 import { connect, type ChannelModel, type ConfirmChannel } from 'amqplib';
 import { fork, type ChildProcess } from 'node:child_process';
@@ -55,7 +56,7 @@ describe('SESSION_COMPLETED through Nest RMQ and PostgreSQL', () => {
       'Timed out: ' + workers.map((worker) => worker.output).join('\n'),
     );
   }
-  async function start(barrier = false) {
+  async function start(barrier = false, qualification = false) {
     const child = fork(
       resolve('test/fixtures/session-completion-worker.cjs'),
       [],
@@ -63,6 +64,7 @@ describe('SESSION_COMPLETED through Nest RMQ and PostgreSQL', () => {
         env: {
           ...process.env,
           RMQ_TEST_QUEUE: queue,
+          RMQ_TEST_QUALIFICATION: String(qualification),
           RMQ_TEST_ACK_BARRIER: String(barrier),
         },
         execArgv: ['--max-old-space-size=128'],
@@ -192,6 +194,74 @@ describe('SESSION_COMPLETED through Nest RMQ and PostgreSQL', () => {
     await stop(worker);
     expect((await channel.checkQueue(queue)).messageCount).toBe(0);
     expect(await effects()).toEqual(before);
+  });
+
+  it('issues one frozen target reward across concurrent completion deliveries', async () => {
+    const fact = sessionCompletion();
+    const userId = randomUUID();
+    const orderId = randomUUID();
+    const sessionId = fact.sessionId;
+    const paid = new Date('2024-02-29T09:00:00Z');
+    await prisma.loyaltyProfile.create({ data: { userId } });
+    await prisma.customerFactsProjection.create({
+      data: {
+        userId,
+        registeredAtUtc: new Date('2023-01-01Z'),
+        appliedRevision: 1,
+        occurredAtUtc: paid,
+        sourceEventId: randomUUID(),
+        lastAppliedAt: paid,
+      },
+    });
+    const service = new RewardSnapshotService(prisma);
+    service.now = () => Promise.resolve(paid);
+    const request = {
+      userId,
+      orderId,
+      sessionId,
+      attemptId: randomUUID(),
+      cashMinor: '20000',
+      currency: 'UAH',
+      pointsUsed: 25,
+      eventType: 'STANDARD' as const,
+      gold: false,
+    };
+    const { snapshotId } = await service.prepare(request);
+    await service.transition({ ...request, snapshotId, action: 'START' });
+    await prisma.purchaseCompositionFact.create({
+      data: {
+        userId,
+        orderId,
+        eventId: orderId,
+        sessionId,
+        snapshotId,
+        schemaVersion: 2,
+        paidAmount: 200,
+        ticketCount: 4,
+        vipTicketCount: 1,
+        purchasedAt: paid,
+      },
+    });
+    const first = await start(false, true);
+    const second = await start(false, true);
+    // Different wire bytes, identical business fact. Both consumers must enter the handler.
+    await Promise.all([
+      publish(fact),
+      publish(Object.fromEntries(Object.entries(fact).reverse())),
+    ]);
+    await until(
+      () => [first, second],
+      (active) =>
+        active.every((worker) =>
+          worker.messages.some((m) => m.kind === 'ready-to-qualify'),
+        ),
+    );
+    for (const worker of [first, second]) worker.child.send('qualify');
+    await until(completed, (count) => count === 2);
+    expect(
+      await prisma.loyaltyProfile.findUniqueOrThrow({ where: { userId } }),
+    ).toMatchObject({ balance: 6, lifetimePoints: 6 });
+    expect(await prisma.pointSource.count({ where: { userId } })).toBe(1);
   });
 
   it('deduplicates semantic republishes across two real Nest consumer instances', async () => {

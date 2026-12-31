@@ -48,6 +48,38 @@ describe('points allocation on PostgreSQL', () => {
     if (prisma) await prisma.$disconnect();
   });
 
+  it('S10 spends 150 from the first two sources and leaves 120 untouched', async () => {
+    const ids = [randomUUID(), randomUUID(), randomUUID()];
+    await prisma.$transaction(async (tx) => {
+      for (const [i, amount] of [100, 80, 120].entries()) {
+        await issuePointsSource(tx, {
+          userId,
+          sourceId: ids[i],
+          sourceRef: ids[i],
+          amount,
+          issuedAt,
+          originalExpiresAt: new Date(
+            now.getTime() + [3, 14, 60][i] * 86400000,
+          ),
+        });
+      }
+      const result = await redeemPoints(tx, {
+        userId,
+        redemptionId: randomUUID(),
+        debitRef: randomUUID(),
+        amount: 150,
+      });
+      expect(result.funding).toEqual([
+        { sourceId: ids[0], amount: 100 },
+        { sourceId: ids[1], amount: 50 },
+      ]);
+    });
+    const balances = await prisma.pointSource.findMany({
+      where: { userId },
+      orderBy: { originalExpiresAt: 'asc' },
+    });
+    expect(balances.map((s) => s.remaining)).toEqual([0, 30, 120]);
+  });
   it('spends earliest sources first, including partial consumption', async () => {
     const a = randomUUID();
     const b = randomUUID();

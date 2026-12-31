@@ -53,6 +53,12 @@ deliveries.handle = async (operation, data, context, work) => {
     // Independent parent DB reader verifies commit, then kills this process.
     context.getChannelRef().ack = () => notify('ack-waiting');
   }
+  if (process.env.RMQ_TEST_QUALIFICATION === 'true') {
+    await new Promise((resolve) => {
+      process.once('message', resolve);
+      notify('ready-to-qualify');
+    });
+  }
   await realHandle(operation, data, context, work);
   notify('handled');
 };
@@ -63,6 +69,13 @@ Module({
     { provide: PrismaService, useValue: prisma },
     { provide: RmqDeliveryService, useValue: deliveries },
     SessionCompletionService,
+    ...(process.env.RMQ_TEST_QUALIFICATION === 'true'
+      ? [
+          require('../../dist/loyalty/points-allocation').SourceAccounting,
+          require('../../dist/loyalty/purchase-reward.service')
+            .PurchaseRewardService,
+        ]
+      : []),
   ],
 })(FixtureModule);
 let app;

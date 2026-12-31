@@ -58,4 +58,17 @@ describe('LoyaltyService.calculateDiscount', () => {
       amountToPay: 150,
     });
   });
+
+  it('treats expired balance as unavailable for discount preview', async () => {
+    findUnique.mockResolvedValueOnce({
+      balance: 200,
+      balanceExpiresAt: new Date(Date.now() - 1000),
+    });
+
+    await expect(service.calculateDiscount('expired', 150)).resolves.toEqual({
+      isAllowed: false,
+      pointsToDeduct: 0,
+      amountToPay: 150,
+    });
+  });
 });

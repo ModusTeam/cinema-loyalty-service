@@ -8,6 +8,7 @@ import * as accounting from 'src/loyalty/points-allocation';
 import { PointCommandResult } from 'src/loyalty/point-command-idempotency';
 import { LoyaltyExpirationService } from 'src/loyalty/loyalty-expiration.service';
 import { Test } from '@nestjs/testing';
+import { AdminLoyaltyService } from 'src/loyalty/admin-loyalty.service';
 import { LoyaltyService } from 'src/loyalty/loyalty.service';
 import { LoyaltyCalculatorService } from 'src/loyalty/loyalty-calculator.service';
 import { AchievementsService } from 'src/achievements/achievements.service';
@@ -415,6 +416,10 @@ it('requires caller-owned READ COMMITTED and an existing locked profile', async 
 it('preserves legacy debit-linked full refund and duplicate protection', async () => {
   await source();
   await run();
+  await prisma.loyaltyProfile.update({
+    where: { userId },
+    data: { balanceExpiresAt: new Date('2090-01-01T00:00:00Z') },
+  });
   const module = await Test.createTestingModule({
     providers: [
       LoyaltyExpirationService,
@@ -794,3 +799,226 @@ it('serializes expiry after a committed debit without spending the expired remai
   expect(row).toEqual({ remaining: 0, spent: 80n, expired: 20n });
   expect((await snapshot()).counts.redemptions).toBe(1n);
 });
+
+it('T020 uses sources for checkout, refunds and expiry only in the target assembly', async () => {
+  const module = await Test.createTestingModule({
+    providers: [
+      LoyaltyService,
+      LoyaltyExpirationService,
+      accounting.SourceAccounting,
+      { provide: PrismaService, useValue: prisma },
+      LoyaltyCalculatorService,
+      { provide: AchievementsService, useValue: {} },
+      { provide: EventEmitter2, useValue: new EventEmitter2() },
+    ],
+  }).compile();
+  try {
+    const service = module.get(LoyaltyService);
+    const expiry = module.get(LoyaltyExpirationService);
+    const late = await source(50);
+    const first = await source(
+      25,
+      randomUUID(),
+      new Date('2026-02-10T00:00:00Z'),
+    );
+    await source(25, randomUUID(), before);
+    expect((await service.getBalance(userId)).balance).toBe(75);
+    expect(await service.calculateDiscount(userId, 50)).toMatchObject({
+      pointsToDeduct: 25,
+      amountToPay: 25,
+    });
+    expect(
+      await service.deductPoints(
+        userId,
+        30,
+        input.orderId,
+        input.idempotencyKey,
+      ),
+    ).toMatchObject({ success: true, balanceAfter: 45 });
+    expect(
+      (
+        await prisma.pointSource.findFirstOrThrow({
+          where: { sourceId: first },
+        })
+      ).remaining,
+    ).toBe(0);
+    expect(
+      (await prisma.pointSource.findFirstOrThrow({ where: { sourceId: late } }))
+        .remaining,
+    ).toBe(45);
+    await prisma.$executeRaw`UPDATE checkout_test_clock SET now=${deadline}`;
+    expect(
+      await expiry.refundPoints(userId, 30, input.orderId, 'target-refund'),
+    ).toMatchObject({ success: true, balanceAfter: 30 });
+    await prisma.$executeRaw`UPDATE checkout_test_clock SET now=${new Date('2026-04-05T00:00:00Z')}`;
+    await expiry.expirePoints();
+    expect(
+      (await prisma.loyaltyProfile.findUniqueOrThrow({ where: { userId } }))
+        .balance,
+    ).toBe(0);
+    expect(
+      await expiry.refundPoints(userId, 30, input.orderId, 'target-refund'),
+    ).toMatchObject({ success: true, balanceAfter: 30 });
+    expect((await service.getBalance(userId)).balance).toBe(0);
+    expect(await prisma.pointSourceExtension.count({ where: { userId } })).toBe(
+      2,
+    );
+  } finally {
+    await module.close();
+  }
+});
+it('T020 admin profile and list show only spendable sources before the worker runs', async () => {
+  await source(25, randomUUID(), before);
+  await source(75);
+  const admin = new AdminLoyaltyService(
+    prisma,
+    new LoyaltyCalculatorService(),
+    new accounting.SourceAccounting(),
+  );
+  const card = await admin.getUserBalanceGrpc(userId);
+  const list = await admin.getUsersGrpc(10, 0, '', [userId]);
+  expect([card.balance, list.profiles[0].balance]).toEqual([75, 75]);
+});
+it.each([
+  'EARN_TICKET',
+  'EARN_SPECIAL',
+  'EARN_PROMO',
+  'EARN_FOOD',
+  'EARN_BIRTHDAY',
+  'EARN_ACHIEVEMENT',
+  'ADMIN_ADDITION',
+  'GOLD_COMPENSATION',
+])('T020 attributes %s credit to the original movement', async (type) => {
+  const sources = new accounting.SourceAccounting();
+  await prisma.$transaction(async (tx) => {
+    await tx.loyaltyProfile.update({ where: { userId }, data: { balance: 0 } });
+    const at = await sources.settle(tx, userId);
+    const credit = await tx.pointsTransaction.create({
+      data: {
+        userId,
+        type,
+        points: 25,
+        balanceAfter: 25,
+        description: 'source attribution',
+      },
+    });
+    await tx.loyaltyProfile.update({
+      where: { userId },
+      data: { balance: 25 },
+    });
+    await sources.record(tx, credit, at);
+    expect(
+      await tx.pointSource.findFirstOrThrow({ where: { userId } }),
+    ).toMatchObject({
+      sourceId: credit.id,
+      sourceRef: credit.id,
+      remaining: 25,
+      issuedAt: at,
+    });
+    expect(await sources.available(tx, userId)).toMatchObject({ balance: 25 });
+  });
+});
+it('T020 credits only attributable sources, settles debt and replays the final admin balance', async () => {
+  const module = await Test.createTestingModule({
+    providers: [
+      AdminLoyaltyService,
+      accounting.SourceAccounting,
+      { provide: PrismaService, useValue: prisma },
+      LoyaltyCalculatorService,
+    ],
+  }).compile();
+  try {
+    const admin = module.get(AdminLoyaltyService);
+    await expect(
+      admin.modifyPointsGrpc(userId, 'admin', 5, 'missing sources', 'op1'),
+    ).rejects.toThrow();
+    await prisma.loyaltyProfile.update({
+      where: { userId },
+      data: { balance: 0 },
+    });
+    await prisma.$executeRaw`INSERT INTO point_debts(id,user_id,amount,origin_ref) VALUES (${randomUUID()}::uuid,${userId}::uuid,4,'example-reversal')`;
+    for (let i = 0; i < 2; i++) {
+      expect(
+        await admin.modifyPointsGrpc(userId, 'admin', 5, 'award', 'op2'),
+      ).toMatchObject({ balance: 1 });
+    }
+    expect(await prisma.pointSource.count({ where: { userId } })).toBe(1);
+    expect(
+      (await prisma.pointSource.findFirstOrThrow({ where: { userId } }))
+        .remaining,
+    ).toBe(1);
+    expect(
+      await prisma.pointsTransaction.count({
+        where: { userId, type: 'DEBT_SETTLEMENT', points: -4 },
+      }),
+    ).toBe(1);
+    expect(
+      await admin.modifyPointsGrpc(userId, 'admin', -1, 'correction', 'op3'),
+    ).toMatchObject({ balance: 0 });
+    expect(
+      (await prisma.pointSource.findFirstOrThrow({ where: { userId } }))
+        .remaining,
+    ).toBe(0);
+  } finally {
+    await module.close();
+  }
+});
+
+it('T020 uses restored credit against outstanding debt once and preserves the refund replay', async () => {
+  const sources = new accounting.SourceAccounting();
+  await source();
+  const debit = { ...input, amount: 100 };
+  expect(
+    await prisma.$transaction((tx) =>
+      accounting.debitCheckoutPoints(tx, debit, sources),
+    ),
+  ).toMatchObject({ success: true, balanceAfter: 0 });
+  const debt = await prisma.pointDebt.create({
+    data: { userId, originRef: 'refund-reversal', amount: 60 },
+  });
+  const refund = { ...debit, idempotencyKey: 'target-compensation' };
+  for (let i = 0; i < 2; i++)
+    expect(
+      await prisma.$transaction((tx) =>
+        accounting.refundCheckoutPoints(tx, refund, sources),
+      ),
+    ).toMatchObject({ success: true, balanceAfter: 40 });
+  expect(
+    await prisma.pointsTransaction.findFirst({
+      where: { userId, type: 'REFUND' },
+    }),
+  ).toMatchObject({ balanceAfter: 100 });
+  expect(
+    await prisma.pointDebtSettlement.count({ where: { debtId: debt.id } }),
+  ).toBe(1);
+  expect(
+    await prisma.$transaction((tx) => sources.available(tx, userId)),
+  ).toMatchObject({ balance: 40 });
+});
+it('drains multiple expiry pages before checkout at one cutoff', async () => {
+  await prisma.loyaltyProfile.update({
+    where: { userId },
+    data: { balance: 601 },
+  });
+  await prisma.pointSource.createMany({
+    data: Array.from({ length: 501 }, () => ({
+      userId,
+      sourceId: randomUUID(),
+      sourceRef: randomUUID(),
+      issuedAt,
+      originalExpiresAt: before,
+      granted: 1,
+      remaining: 1,
+    })),
+  });
+  await source();
+  const sources = new accounting.SourceAccounting();
+  const result = await prisma.$transaction(
+    (tx) => accounting.debitCheckoutPoints(tx, input, sources),
+    sources.transactionOptions,
+  );
+  expect(result).toMatchObject({ success: true, balanceAfter: 20 });
+  expect(await prisma.pointExpiryApplication.count({ where: { userId } })).toBe(
+    501,
+  );
+}, 100000);

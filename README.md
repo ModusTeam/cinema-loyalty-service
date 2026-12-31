@@ -378,7 +378,7 @@ prisma/              schema and migrations
 | PostgreSQL | required for Prisma datasource |
 | Redis | required for BullMQ |
 | RabbitMQ | required for event consumers/publishers |
-| Buf CLI | optional, for proto lint/build checks |
+| Buf CLI | fetched by the pinned Bun scripts |
 
 ## Environment
 
@@ -494,6 +494,30 @@ For local development with new migrations:
 ```bash
 bun x prisma migrate dev
 ```
+
+CinemaLoyalty owns `src/proto/loyalty/v1/loyalty.proto`. Copy it unchanged to Platform
+`src/Cinema.Infrastructure/Protos/loyalty.proto`. Update the LF digest in both CI checks
+together after Buf compatibility review. Set `MONOLITH_REPO` to the Platform checkout
+(default `../cinema-platform-back`). Use `bun run test:contracts` for both trees or
+`bun run test:contracts --standalone` for Loyalty CI with full Git history.
+
+D3 client migration (target contract, not enforced by these checks on live routes):
+keep the `/api` prefix. Migrate clients before requiring the headers. Persist one
+`Idempotency-Key` per logical reservation, checkout or admin adjustment. Send the
+confirmed quoteId on either checkout route. Retry lost responses unchanged. After
+authorization, an identical retry returns the original result or pending status.
+Changed parameters under one key conflict. Read current state via
+`GET /api/orders/{id}/status`. The POST examples in `test/idempotency.json` use
+symbolic IDs and only the fields being varied. T024 must supply valid remaining
+fields and authenticated subjects before testing HTTP.
+
+TicketPurchased accepts unversioned v1 and numeric versions 1 and 2. Legacy
+v1 purchases follow the original accrual path. In compatibility mode v2 records
+composition and follows legacy accrual. With LOYALTY_TARGET_ECONOMY=true, new v2
+purchases require a matching started reward snapshot and qualify after session
+completion. Preserve eventId
+on replay. Unknown versions and conflicting facts go to quarantine. Older processed
+rows without a fingerprint retain eventId-only deduplication.
 
 Validate proto files:
 
@@ -750,14 +774,16 @@ Internal / UNLICENSED.
 
 ## Admin pagination and runtime
 
-Admin transaction history and user lists enforce a maximum page size of 100 in loyalty itself. Omitted limit or protobuf `limit=0` selects 50; limits 1–100 are accepted. Negative, fractional, non-finite or over-limit values return gRPC `INVALID_ARGUMENT`. Omitted/zero skip selects 0; negative/fractional/non-finite skip is rejected. Existing filters and total counts are unchanged. Current monolith admin validators already require limit 1–100 and nonnegative skip.
+Admin transaction history and user lists enforce a maximum page size of 100 in loyalty itself. Omitted limit or protobuf `limit=0` selects 50; limits 1ï¿½100 are accepted. Negative, fractional, non-finite or over-limit values return gRPC `INVALID_ARGUMENT`. Omitted/zero skip selects 0; negative/fractional/non-finite skip is rejected. Existing filters and total counts are unchanged. Current monolith admin validators already require limit 1ï¿½100 and nonnegative skip.
 
 The production image runs compiled Node.js 22 as the existing unprivileged `node` user (UID/GID 1000). Install/build and migrations remain separate from application startup. Dist artifacts are owned by `node`; dependencies are readable without application write access. Container startup requires existing PostgreSQL/Redis/RabbitMQ configuration and schema. The image does not require privileged ports. HTTP uses a single configured CORS policy; CORS is browser response policy, not authentication or network encryption.
 
 
-## Dormant points allocation foundation
+## Points allocation and activation
 
-The allocation tables and transaction-scoped helpers are not registered or called by active writers. They do not backfill historical balances or make `loyalty_profiles.balance` equal to source remainders. Source and redemption IDs, and source/debit references, are unique per user. Source grant, first committed issuance time, original expiry and reference are immutable on replay. The caller supplies trusted issuance and expiry facts from actual committed issuance, never fabricated from a legacy balance or arbitrary imported timestamps; a future policy must implement the approved 12-calendar-month rule from first committed issuance, including calendar/time-zone details. This slice does not calculate that policy.
+By default, compatibility mode uses legacy accounting. With `LOYALTY_TARGET_ECONOMY=true`, LoyaltyModule provides SourceAccounting and PurchaseRewardService. Checkout debits use source allocations and new v2 purchases require a matching reward snapshot and session completion. Enabling the flag does not backfill historical balances.
+
+Before enabling this mode, pause writers, apply migrations and run `bun run check:economy`. Reconcile any discrepancies against the ledger before starting writers. The check does not repair balances. Use trusted issuance facts for new sources. Source and redemption IDs and source/debit references are unique per user. Source grant, first committed issuance time, original expiry and reference are immutable on replay.
 
 Redemption uses the database clock after the existing profile lock, spends available sources in effective expiry/UUID order, and records the debit reference and immutable source splits. Callers must pass one interactive transaction and atomically include their own ledger, balance and idempotency writes; the helpers verify that the profile row lock still belongs to an assigned PostgreSQL transaction before writing. Deferred conservation constraints additionally reject incomplete funding mutations. The PostgreSQL check relies on the row lock assigning a transaction ID; callers must still pass the actual interactive tx. Replay returns the saved splits.
 
@@ -771,7 +797,7 @@ Redemption funding totals are maintained by an INSERT trigger in the same transa
 
 Accounting writes must use the transaction-scoped helpers and database decision clock. Constraints enforce final conservation and source validity windows; they do not reconstruct historical bucket availability for arbitrary manually backdated SQL facts. Historical imports and direct operational SQL writes are outside the supported accounting API.
 
-`getPointsAvailability(tx, { userId })` is a dormant internal read projection. It locks an existing profile and requires the caller's interactive READ COMMITTED transaction, rejecting root clients and other isolation levels. It reads `points_decision_time()` once after the lock and traverses source UUID keysets in batches of 100 using that same time. Its bigint totals distinguish accounting remainder, spendable, unavailable, original availability and extended availability: remainder equals spendable plus unavailable, and spendable equals original plus extended availability. `nextExpiry` is the earliest deadline of positive currently spendable funds; it is null if none are eligible. Redemption shares the SQL eligibility policy. Reads do not expire or rewrite accounting facts, create profiles, or touch legacy balances, ledger entries, command keys or outbox rows.
+`getPointsAvailability(tx, { userId })` is an internal read projection. It locks an existing profile and requires the caller's interactive READ COMMITTED transaction, rejecting root clients and other isolation levels. It reads `points_decision_time()` once after the lock and traverses source UUID keysets in batches of 100 using that same time. Its bigint totals distinguish accounting remainder, spendable, unavailable, original availability and extended availability: remainder equals spendable plus unavailable, and spendable equals original plus extended availability. `nextExpiry` is the earliest deadline of positive currently spendable funds; it is null if none are eligible. Redemption shares the SQL eligibility policy. Reads do not expire or rewrite accounting facts, create profiles, or touch legacy balances, ledger entries, command keys or outbox rows.
 
 `getPointsAvailabilityPage(tx, { userId, afterSourceId?, limit? })` also locks an existing profile and requires the caller's interactive READ COMMITTED transaction, rejecting root clients and other isolation levels. It returns source identity, accounting remainder, original/extended availability, unavailable quantity, original expiry, saved extension deadline and effective expiry. Effective expiry is null without positive eligible funds. Pages use source UUID order rather than FEFO, default to 100 rows and accept limits from 1 to 100; the next cursor is an exclusive lexical UUID bound and need not refer to an existing or owned source. Each call obtains its own decision time and transaction observation, so separate page requests do not guarantee a shared snapshot. Neither read reserves funds: a later redemption, including within the same transaction, evaluates its own current database time. Internal bigint summaries are not serialized through current APIs; activation requires an explicit range policy for legacy int32 contracts.
 
@@ -779,6 +805,29 @@ Accounting writes must use the transaction-scoped helpers and database decision 
 
 `expirePointsBatch(tx, { userId, afterSourceId?, limit? })` processes at most 500 due sources for one existing profile in the caller transaction, defaulting to 500. It uses one post-lock decision time and at most two bounded circular UUID candidate queries with one lookahead row. Wrapping behind the cursor includes late restored credits without duplicating a source within a call. The next cursor is the last processed source when more candidates exist, otherwise null. Commit each page before persisting its cursor; an interrupted transaction rolls back the entire page. A cursor is progress rather than a batch identity: retry after an unknown commit may advance different sources, while durable bucket evidence prevents retiring the same credit twice. Individual operation IDs provide exact result replay. No worker is registered.
 
-Reversal, debt, active expiry, ledger integration and writer cutover remain unimplemented. A later coordinated cutover must migrate every writer before relying on allocation totals. This additive dormant foundation alone does not satisfy the full Stage 2 cutover acceptance criteria. The focused tests exercise bounded multi-source cases; production fan-out, contention latency and capacity still require measurement before activation. Before activation, benchmark full restorations with 100 and 1000 funding splits plus 10 concurrent operations on the same and different profiles; record transaction/lock-wait p95 and p99, query counts and PostgreSQL buffer use against the configured transaction timeout.
+Local verification of target-mode accounting does not establish deployment readiness. The focused tests exercise bounded multi-source cases; production fan-out, contention latency and capacity still require measurement before activation. Before activation, benchmark full restorations with 100 and 1000 funding splits plus 10 concurrent operations on the same and different profiles; record transaction/lock-wait p95 and p99, query counts and PostgreSQL buffer use against the configured transaction timeout.
 
 The PostgreSQL integration runner owns serial execution because suites share one disposable database and override its decision clock. Worker-mode flags (including --no-runInBand, --maxWorkers and aliases) and the end-of-options marker are rejected before Docker startup; normal Jest test filters remain supported.
+
+### Annual counter migration
+
+Before enabling writers, pause jobs and consumers. Check for historical rows with
+`SELECT user_id, year_points, year_visits FROM loyalty_profiles WHERE stats_year IS NULL`.
+If any remain, establish the UTC counter year from audited records. Do not guess
+from the current date. If counters mix periods, reconcile those separately first.
+From a secure directory containing a reviewed `annual-periods.csv` with header
+`user_id,stats_year,expected_points,expected_visits`, run
+`psql -X -f /path/to/scripts/reconcile-annual-periods.sql` against the intended
+database. The transaction fails on missing rows, duplicate IDs, stale counters
+or invalid dates. Keep writers paused until the query returns no rows.
+
+Existing installations must retain applied migration checksums. On large
+databases, schedule the original refund CHECK migration during a maintenance
+window. For new constraints, add them NOT VALID and validate in a separate
+transaction before accepting writes.
+
+Before switching to the target economy, keep writers paused and run
+`bun run check:economy` against the migrated database. It locks one profile at a time,
+checks annual periods and runs the checkout source projection without issuing credits.
+A nonzero exit blocks activation. Reconcile any legacy balances against their ledger
+before retrying. Never use a mode switch to repair historical balances.

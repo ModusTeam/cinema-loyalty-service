@@ -49,7 +49,7 @@ describe('Admin pagination bounds', () => {
       ).toEqual({ profiles: [], totalCount: 7 });
       expect(profiles).toHaveBeenCalledWith({
         where: { tier: 'SILVER', userId: { in: ['user-1'] } },
-        orderBy: { lifetimePoints: 'desc' },
+        orderBy: [{ lifetimePoints: 'desc' }, { userId: 'asc' }],
         take: limit || 50,
         skip: 2,
       });
@@ -64,7 +64,7 @@ describe('Admin pagination bounds', () => {
       await service.getTransactionHistoryGrpc('user-1', limit, 2);
       expect(history).toHaveBeenCalledWith({
         where: { userId: 'user-1' },
-        orderBy: { createdAt: 'desc' },
+        orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
         take: limit || 50,
         skip: 2,
       });

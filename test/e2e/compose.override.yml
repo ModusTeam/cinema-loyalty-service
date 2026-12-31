@@ -12,7 +12,8 @@ services:
     container_name: ${E2E_PROJECT}-rabbitmq
     ports: !override ['127.0.0.1::5672', '127.0.0.1::15672']
     healthcheck:
-      test: ['CMD', 'rabbitmq-diagnostics', '-q', 'check_running']
+      # Do not let the root health probe create the node cookie before the broker.
+      test: ['CMD-SHELL', 'test -s /var/lib/rabbitmq/.erlang.cookie && rabbitmq-diagnostics -q check_running']
       interval: 2s
       timeout: 5s
       retries: 30
@@ -36,6 +37,9 @@ services:
     image: redis:7-alpine
     ports: ['127.0.0.1::6379']
     command: ['redis-server', '--requirepass', 'redis_password']
+  mailpit:
+    image: axllent/mailpit:v1.27.8@sha256:6abc8e633df15eaf785cfcf38bae48e66f64beecdc03121e249d0f9ec15f0707
+    ports: ['127.0.0.1::8025']
   monolith-api:
     image: loyalty-monolith-e2e:local
     build:
@@ -45,7 +49,9 @@ services:
         monolith: ${MONOLITH_REPO}
     ports: ['127.0.0.1::8080']
     environment: &monolith-env
-      ASPNETCORE_ENVIRONMENT: Production
+      CheckoutPolicy__RequireClientConfirmation: "true"
+      # The decline fixtures use the non-production simulator control API.
+      ASPNETCORE_ENVIRONMENT: Testing
       ASPNETCORE_URLS: http://+:8080
       ConnectionStrings__DefaultConnection: Host=cinema-db;Port=5432;Database=cinema_local_db;Username=postgres;Password=postgres_password
       ConnectionStrings__RedisConnection: cinema-redis:6379,password=redis_password
@@ -60,13 +66,18 @@ services:
       JwtSettings__Audience: loyalty-e2e
       JwtSettings__ExpirationInMinutes: '30'
       SeedIdentity__Enabled: 'false'
+      Payments__Provider: Mock
       TmdbSettings__ApiKey: local-test
       Gemini__ApiKey: local-test
       Gemini__BaseUrl: http://127.0.0.1:9
       TmdbSettings__BaseUrl: http://127.0.0.1:9
       TmdbSettings__ImageBaseUrl: http://127.0.0.1:9
-      SmtpSettings__Host: 127.0.0.1
-      SmtpSettings__Port: '9'
+      SmtpSettings__SessionsUrl: 'https://cinema.demo.example/sessions'
+      SmtpSettings__Host: mailpit
+      SmtpSettings__Port: '1025'
+      SmtpSettings__SenderEmail: cinema@demo.example
+      SmtpSettings__Username: ''
+      SmtpSettings__Password: ''
   monolith-migrate:
     image: loyalty-monolith-e2e:local
     entrypoint: ['dotnet', '/updater/Cinema.DbUpdater.dll']
@@ -78,6 +89,7 @@ services:
     ports: ['127.0.0.1::3000', '127.0.0.1::50051']
     environment:
       DATABASE_URL: postgresql://postgres:postgres@loyalty-db:5432/cinema_loyalty_db
+      LOYALTY_TARGET_ECONOMY: ${E2E_TARGET_ECONOMY:-false}
       REDIS_HOST: loyalty-redis
       REDIS_PORT: '6379'
       REDIS_PASSWORD: redis_password

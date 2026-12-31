@@ -1,4 +1,5 @@
-import { Injectable } from '@nestjs/common';
+import { PurchaseRewardService } from './purchase-reward.service';
+import { Injectable, Optional } from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service';
 import { withTransactionRetry } from '../prisma/profile-transaction';
 import { PermanentMessageError } from './consumers/message-failure';
@@ -6,7 +7,10 @@ import { parseSessionCompleted } from './dto/session-completed.dto';
 
 @Injectable()
 export class SessionCompletionService {
-  constructor(private readonly prisma: PrismaService) {}
+  constructor(
+    private readonly prisma: PrismaService,
+    @Optional() private readonly rewards?: PurchaseRewardService,
+  ) {}
 
   async ingest(input: unknown): Promise<void> {
     const fact = parseSessionCompleted(input);
@@ -42,5 +46,6 @@ export class SessionCompletionService {
       )
         throw new PermanentMessageError('SESSION_COMPLETION_IDENTITY_CONFLICT');
     });
+    await this.rewards?.session(fact.sessionId);
   }
 }

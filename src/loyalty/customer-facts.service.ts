@@ -1,4 +1,5 @@
-import { Injectable, Logger, OnModuleDestroy } from '@nestjs/common';
+import { PurchaseRewardService } from './purchase-reward.service';
+import { Injectable, Optional, Logger, OnModuleDestroy } from '@nestjs/common';
 import { Interval } from '@nestjs/schedule';
 import { createHash } from 'node:crypto';
 import { PrismaService } from '../prisma/prisma.service';
@@ -26,7 +27,10 @@ export class CustomerFactsService implements OnModuleDestroy {
   private stopped = false;
   private recoveryAfterUserId: string | undefined;
 
-  constructor(private readonly prisma: PrismaService) {}
+  constructor(
+    private readonly prisma: PrismaService,
+    @Optional() private readonly rewards?: PurchaseRewardService,
+  ) {}
 
   async ingest(input: unknown): Promise<void> {
     const fact = parseCustomerFact(input);
@@ -66,6 +70,7 @@ export class CustomerFactsService implements OnModuleDestroy {
         });
         await this.applyContiguous(tx, fact.userId);
       });
+      await this.rewards?.reconcile(fact.userId);
     } catch (error: unknown) {
       // Different profiles do not share a lock. The global eventId constraint is
       // their arbiter; inspect committed evidence in a fresh transaction/snapshot.
@@ -222,6 +227,7 @@ export class CustomerFactsService implements OnModuleDestroy {
           await lockLoyaltyProfile(tx, userId, true);
           await this.applyContiguous(tx, userId);
         });
+        await this.rewards?.reconcile(userId);
       } catch {
         this.logger.error(
           JSON.stringify({ userId, code: 'CUSTOMER_FACT_RECOVERY_FAILED' }),

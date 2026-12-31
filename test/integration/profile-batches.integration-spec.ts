@@ -10,7 +10,7 @@ import { ConfigService } from '@nestjs/config';
 import { Test, TestingModule } from '@nestjs/testing';
 import { randomUUID } from 'node:crypto';
 import { Prisma, LoyaltyProfile } from 'src/generated/prisma/client';
-import { INJECTION_TOKENS } from 'src/loyalty/constants/loyalty.constants';
+import { OutboxEventType } from 'src/loyalty/enums/loyalty.enums';
 import { LoyaltyExpirationService } from 'src/loyalty/loyalty-expiration.service';
 import { PrismaService } from 'src/prisma/prisma.service';
 
@@ -23,7 +23,6 @@ describe('Profile batch traversal on PostgreSQL', () => {
   let module: TestingModule;
   let prisma: PrismaService;
   let expiration: LoyaltyExpirationService;
-  const notifiedUsers: string[] = [];
   const past = new Date('2020-01-01T00:00:00Z');
   const future = new Date('2090-01-01T00:00:00Z');
 
@@ -46,14 +45,6 @@ describe('Profile batch traversal on PostgreSQL', () => {
           provide: ConfigService,
           useValue: new ConfigService({ DATABASE_URL: databaseUrl }),
         },
-        {
-          provide: INJECTION_TOKENS.RABBITMQ_LOYALTY_CLIENT,
-          useValue: {
-            emit: (_event: string, payload: { userId: string }) => {
-              notifiedUsers.push(payload.userId);
-            },
-          },
-        },
       ],
     }).compile();
     prisma = module.get(PrismaService);
@@ -62,8 +53,7 @@ describe('Profile batch traversal on PostgreSQL', () => {
   });
 
   beforeEach(async () => {
-    await prisma.$executeRaw`TRUNCATE loyalty_profiles, points_transactions CASCADE`;
-    notifiedUsers.length = 0;
+    await prisma.$executeRaw`TRUNCATE loyalty_profiles, points_transactions, outbox_events CASCADE`;
   });
 
   afterAll(async () => {
@@ -170,13 +160,31 @@ describe('Profile batch traversal on PostgreSQL', () => {
       const { candidates, excluded } = await seed(
         count,
         (index) => ({
+          statsYear: new Date().getUTCFullYear() - 1,
           yearPoints: index % 2 === 0 ? 100 + index : 0,
           yearVisits: index % 2 === 1 ? 1 + index : 0,
         }),
-        [{ yearPoints: 0, yearVisits: 0 }],
+        [
+          {
+            statsYear: new Date().getUTCFullYear(),
+            yearPoints: 7,
+            yearVisits: 1,
+          },
+        ],
       );
+      if (count > 500) {
+        await expect(
+          expiration.resetAnnualStats(() =>
+            Promise.reject(new Error('interrupted')),
+          ),
+        ).rejects.toThrow('interrupted');
+      }
       await expiration.resetAnnualStats();
-      await expectProfiles(candidates, { yearPoints: 0, yearVisits: 0 });
+      await expectProfiles(candidates, {
+        statsYear: new Date().getUTCFullYear(),
+        yearPoints: 0,
+        yearVisits: 0,
+      });
       await expectProfiles(excluded, {});
       expect(await prisma.pointsTransaction.count()).toBe(0);
     },
@@ -191,7 +199,7 @@ describe('Profile batch traversal on PostgreSQL', () => {
     await expectProfiles(excluded, {});
   });
 
-  it('notifies all 501 candidates when the previous cursor leaves the filter', async () => {
+  it('stages one reminder per user for all 501 candidates when the previous cursor leaves the filter', async () => {
     const soon = new Date(Date.now() + 5 * 24 * 60 * 60 * 1000);
     const { candidates, excluded } = await seed(
       501,
@@ -203,12 +211,35 @@ describe('Profile batch traversal on PostgreSQL', () => {
       ],
     );
     await expiration.notifyExpiringUsers();
-    const compareIds = (a: string, b: string) => a.localeCompare(b);
-    expect([...notifiedUsers].sort(compareIds)).toEqual(
-      candidates.map((profile) => profile.userId).sort(compareIds),
-    );
-    await expectProfiles(excluded, {});
+    const reminders = () =>
+      prisma.outboxEvent.findMany({
+        where: { type: OutboxEventType.POINTS_EXPIRING },
+        orderBy: { aggregateId: 'asc' },
+        select: {
+          id: true,
+          aggregateId: true,
+          payload: true,
+          publishedAt: true,
+        },
+      });
+    const staged = await reminders();
+    expect(staged).toHaveLength(501);
+    const expected = new Map(candidates.map((p) => [p.userId, p.balance]));
+    for (const row of staged) {
+      expect(expected.has(row.aggregateId)).toBe(true);
+      expect(row.publishedAt).toBeNull();
+      expect(row.payload).toEqual({
+        notificationId: row.id,
+        userId: row.aggregateId,
+        points: expected.get(row.aggregateId),
+        expiresAt: soon.toISOString(),
+        window: '30d',
+      });
+      expected.delete(row.aggregateId);
+    }
+    expect(expected.size).toBe(0);
     await expiration.notifyExpiringUsers();
-    expect(notifiedUsers).toHaveLength(501);
+    expect(await reminders()).toEqual(staged);
+    await expectProfiles(excluded, {});
   });
 });
