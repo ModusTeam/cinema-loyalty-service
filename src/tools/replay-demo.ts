@@ -146,8 +146,8 @@ const schema = z.object({
 });
 const logger = new ConsoleLogger('DemoReplay');
 
-async function main() {
-  const [flag, file, ...other] = process.argv.slice(2);
+export async function replayDemo(args: string[]) {
+  const [flag, file, ...other] = args;
   if (flag !== '--facts' || !file || other.length)
     throw new Error('Expected --facts');
   const target = new URL(demoFactsConfig().DATABASE_URL);
@@ -437,7 +437,8 @@ async function main() {
     await app.close();
   }
 }
-void main().catch((error) => {
-  logger.error(error instanceof Error ? error.name : 'Replay failed');
-  process.exitCode = 1;
-});
+if (require.main === module)
+  void replayDemo(process.argv.slice(2)).catch((error) => {
+    logger.error(error instanceof Error ? error.name : 'Replay failed');
+    process.exitCode = 1;
+  });

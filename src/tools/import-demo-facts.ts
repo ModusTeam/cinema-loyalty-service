@@ -42,8 +42,8 @@ const exportSchema = z.object({
   cancelledSessionIds: z.array(customerFactIdSchema).length(25),
 });
 
-async function main(): Promise<void> {
-  const [flag, file, ...extra] = process.argv.slice(2);
+export async function importDemoFacts(args: string[]): Promise<void> {
+  const [flag, file, ...extra] = args;
   if (flag !== '--facts' || !file || extra.length)
     throw new Error('EXPECTED_FACTS_FILE');
   const app = await NestFactory.createApplicationContext(DemoFactsModule, {
@@ -93,7 +93,8 @@ async function main(): Promise<void> {
   }
 }
 
-void main().catch(() => {
-  logger.error('DEMO_FACT_IMPORT_FAILED');
-  process.exitCode = 1;
-});
+if (require.main === module)
+  void importDemoFacts(process.argv.slice(2)).catch(() => {
+    logger.error('DEMO_FACT_IMPORT_FAILED');
+    process.exitCode = 1;
+  });

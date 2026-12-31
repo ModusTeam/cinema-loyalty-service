@@ -6,7 +6,7 @@ import { PrismaService } from '../prisma/prisma.service';
 import { withTransactionRetry } from '../prisma/profile-transaction';
 
 // Run while writers are paused. Reuse the same projection checks as checkout.
-async function checkEconomy() {
+export async function checkEconomy() {
   const db = new PrismaService(
     new ConfigService(customerFactsMaintenanceConfig()),
   );
@@ -42,9 +42,10 @@ async function checkEconomy() {
     await db.$disconnect();
   }
 }
-void checkEconomy().catch(() => {
-  process.stderr.write(
-    'Economy preflight failed. Check database access, annual periods and source reconciliation before activation.\n',
-  );
-  process.exitCode = 1;
-});
+if (require.main === module)
+  void checkEconomy().catch(() => {
+    process.stderr.write(
+      'Economy preflight failed. Check database access, annual periods and source reconciliation before activation.\n',
+    );
+    process.exitCode = 1;
+  });

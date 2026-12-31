@@ -49,6 +49,20 @@ try {
       `${process.env.NODE_OPTIONS ?? ''} --experimental-vm-modules`.trim(),
   };
   run(process.execPath, ['x', 'prisma', 'migrate', 'deploy'], env);
+  // Clone the empty migrated schema before any suite writes to the shared database.
+  run('docker', [
+    ...compose,
+    'exec',
+    '-T',
+    'postgres',
+    'createdb',
+    '-U',
+    'loyalty_test',
+    '-T',
+    'loyalty_integration',
+    'loyalty_demo_test',
+  ]);
+  env.DEMO_INTEGRATION_URL = new URL('/loyalty_demo_test', databaseUrl).href;
   // Integration tests exercise the actual maintenance CLI; never use stale dist.
   run(process.execPath, ['run', 'build'], env);
   run(
